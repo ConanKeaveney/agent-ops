@@ -5,9 +5,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from agent_report import audit, timing  # noqa: E402
+from agent_report import audit, bloat, cost, hooks, timing, waits  # noqa: E402
 
-COMMANDS = {"audit": audit.main, "time": timing.main}
+COMMANDS = {"audit": audit.main, "time": timing.main, "hooks": hooks.main, "cost": cost.main, "bloat": bloat.main, "waits": waits.main}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
