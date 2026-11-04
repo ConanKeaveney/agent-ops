@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>dev.claude.otel-viewer</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@VIEWER@</string>
+    <string>--open-browser=false</string>
+    <string>--host</string><string>localhost</string>
+    <string>--http</string><string>4328</string>
+    <string>--db</string><string>@HOME@/.claude/telemetry/otel.duckdb</string>
+    <string>--db-max-size</string><string>1GB</string>
+  </array>
+  <key>WorkingDirectory</key><string>@HOME@/.claude/telemetry</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>@HOME@/.claude/telemetry/viewer.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/.claude/telemetry/viewer.log</string>
+</dict>
+</plist>
