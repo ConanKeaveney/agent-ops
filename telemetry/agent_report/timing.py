@@ -943,11 +943,14 @@ def self_test() -> int:
         (outside / "k.py").write_text("python3 label_harness.py --arm C\n")
         (tmp / "up.sh").write_text("python3 label_harness.py --arm D\n")
         escapes = [("a substring '/tmp/' directory outside the roots", f"python3 {outside}/k.py > $S/sub.log 2>&1 &", "sub.log"),
-                   ("a '..' climbing out of /tmp", f"bash /tmp/../..{tmp}/up.sh > $S/up.log 2>&1 &", "up.log")]
-        for name, launcher, log in escapes:
-            classify("Bash", {"command": launcher}, state)
-            got = classify("Bash", {"command": f"wait-for --log $S/{log} --until x"}, state)
-            check("script location", got == "wait-for: other", f"wanted other, got {got!r}  <- {name} is not read")
+                   ("a '..' climbing out of the allowed root",
+                    f"bash {roots}/{os.path.relpath(tmp / 'up.sh', roots)} > $S/up.log 2>&1 &", "up.log")]
+        from unittest.mock import patch
+        with patch.dict(globals(), ONE_OFF_ROOTS=(str(roots.resolve()) + os.sep,)):
+            for name, launcher, log in escapes:
+                classify("Bash", {"command": launcher}, state)
+                got = classify("Bash", {"command": f"wait-for --log $S/{log} --until x"}, state)
+                check("script location", got == "wait-for: other", f"wanted other, got {got!r}  <- {name} is not read")
         shutil.rmtree(roots, ignore_errors=True)
         scripts = {
             "arm2.sh": "# wait for the build lease first\npython3 label_harness.py --arm A\n",
@@ -1525,4 +1528,3 @@ def main_report(args: argparse.Namespace) -> int:
               f"agents are back to waiting for results instead of being told")
         return 3
     return 0
-
