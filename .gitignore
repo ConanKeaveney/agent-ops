@@ -1,2 +1,14 @@
 __pycache__/
 *.pyc
+.DS_Store
+/reports/
+spool/
+*.jsonl
+*.jsonl.*
+*.log
+*.duckdb
+*.duckdb.wal
+replay-state.json
+.env
+.venv/
+.claude/worktrees/

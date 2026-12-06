@@ -42,7 +42,7 @@ def _checkout_root() -> str:
 SHARED_CHECKOUT = _checkout_root()
 PROJECT = SHARED_CHECKOUT.replace("/", "-")
 REPORT_ROOT = pathlib.Path.home() / ".tobar" / "reports" / "agent-audit"
-SLUG = "ConanKeaveney/tobar"
+SLUG = os.environ.get("AGENT_OPS_GITHUB_REPO", "")
 SKIP_PREFIXES = ('{"type":"api-request',)
 
 BUILD_CEILING = 3
@@ -1720,6 +1720,8 @@ def telemetry_findings(metrics: dict) -> list[dict]:
 
 
 def run_gh(args: list[str], stdin: Optional[str] = None) -> tuple[int, str]:
+    if not SLUG:
+        return 1, "Set AGENT_OPS_GITHUB_REPO to enable GitHub access."
     try:
         proc = subprocess.run(["gh", *args], input=stdin, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -3051,8 +3053,10 @@ def self_test() -> int:
         check("filing: closed match files anew", plan_filing([item], "2026-W01", legend, stub(closed))[0]["do"] == "create", "closed -> create")
         other = [{"number": 6, "state": "OPEN", "body": body.replace("flow/fixture-slug", "flow/other")}]
         check("filing: other fingerprint files", plan_filing([item], "2026-W01", legend, stub(other))[0]["do"] == "create", "no match -> create")
-        import issues
-        check("filing: body has the five headings", not issues.missing(body), f"missing {issues.missing(body)}")
+        headings = [line for line in body.splitlines() if line.startswith("## ")]
+        check("filing: body has the five headings", headings == [
+            "## TL;DR", "## Description", "## Evidence", "## Subtasks", "## Prerequisites before merging"
+        ], str(headings))
         check("filing: title and labels", actions[0]["title"] == "[sev:high] Fixture finding", actions[0]["title"])
 
         refs = {"T1@3"}
@@ -4102,4 +4106,3 @@ def main(argv: list[str]) -> int:
     if args.self_test:
         return self_test()
     return run_audit(args)
-

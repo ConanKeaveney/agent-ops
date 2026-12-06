@@ -15,13 +15,14 @@ import subprocess
 from datetime import datetime, timedelta
 from typing import Optional
 
+import _build_telemetry
+
 from . import common, fixture, reportutil as ru, spoolread
 
 METRIC = "claude_code.cost.usage"
 MERGE_RE = re.compile(r"^Merge (?:pull request .*? from \S+/|branch ')([^' ]+)")
 REVERTS_RE = re.compile(r"This reverts commit ([0-9a-f]{7,40})")
-DEFAULT_REPO = os.environ.get("AGENT_OPS_TOBAR_REPO", os.path.expanduser("~/src/tobar"))
-DEFAULT_WAITS = os.environ.get("AGENT_OPS_WAIT_LOG", os.path.expanduser("~/.tobar/logs/agent-waits.jsonl"))
+DEFAULT_REPO = os.environ.get("AGENT_OPS_REPO") or os.environ.get("AGENT_OPS_TOBAR_REPO") or "."
 SEP = "\x1f"
 
 
@@ -170,8 +171,8 @@ def _check(root: str) -> None:
 
 def main(argv: list[str]) -> int:
     parser = ru.base_parser("agent_report cost", __doc__.splitlines()[0])
-    parser.add_argument("--repo", default=DEFAULT_REPO, help="tobar git repository (default: %(default)s)")
-    parser.add_argument("--waits", default=DEFAULT_WAITS, help="queue wait log used to map sessions to branches")
+    parser.add_argument("--repo", default=DEFAULT_REPO, help="Git repository (default: %(default)s)")
+    parser.add_argument("--waits", default=_build_telemetry.path(), help="queue wait log used to map sessions to branches")
     parser.add_argument("--churn-days", type=int, default=14)
     args = parser.parse_args(argv)
     if args.self_test:

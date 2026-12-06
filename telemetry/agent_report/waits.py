@@ -12,9 +12,10 @@ import json
 import os
 from typing import Optional
 
+import _build_telemetry
+
 from . import fixture, reportutil as ru, spoolread
 
-DEFAULT_WAITS = os.environ.get("AGENT_OPS_WAIT_LOG", os.path.expanduser("~/.tobar/logs/agent-waits.jsonl"))
 KINDS = {"build-slot": "slot_s", "lane": "lane_s", "model-lock": "lock_s"}
 
 
@@ -100,7 +101,7 @@ def _check(root: str) -> None:
 
 def main(argv: list[str]) -> int:
     parser = ru.base_parser("agent_report waits", __doc__.splitlines()[0])
-    parser.add_argument("--waits", default=DEFAULT_WAITS, help="queue wait log (default: %(default)s)")
+    parser.add_argument("--waits", default=_build_telemetry.path(), help="queue wait log (default: %(default)s)")
     args = parser.parse_args(argv)
     if args.self_test:
         return ru.run_self_test("waits", _check)

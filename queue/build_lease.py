@@ -558,7 +558,7 @@ def wrapped_in_shared_hold() -> bool:
     if not pid or not _model_lock_in_use():
         return False
     state_root = Path(
-        os.environ.get("TOBAR_MODEL_LOCK_DIR")
+        os.environ.get("AGENT_OPS_MODEL_LOCK_DIR") or os.environ.get("TOBAR_MODEL_LOCK_DIR")
         or Path.home() / "labelling-bench-work" / "bases"
     )
     try:
