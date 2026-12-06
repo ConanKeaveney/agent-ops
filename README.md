@@ -1,6 +1,16 @@
 # agent-ops
 
-When two coding agents start builds on the same Mac, they can compete for the same resources. Run their build commands through `agent-ops` to limit how many run at once. You can also see how long builds took and how long they waited.
+`agent-ops` is a set of command-line tools for developers who use AI coding assistants on one Mac. It helps those assistants share the machine while they work and shows you where their time goes.
+
+## What is it for?
+
+Suppose one assistant is fixing a bug while another adds a feature to the same project. You want each to edit its own copy of the code, but both need the same Mac to build and test their changes. With `agent-ops`, you can:
+
+- Give each assistant a separate Git working directory so their edits stay apart.
+- Limit how many builds run at once and let the next build wait for a free slot.
+- See how long builds ran and how long they waited. Optional reports also show which agent tools took time or returned large results.
+
+You still give tasks to your usual coding assistant. Start with the build queue below; you can use it without the other tools.
 
 ## Try the queue
 
