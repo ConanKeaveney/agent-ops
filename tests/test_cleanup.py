@@ -36,6 +36,13 @@ def quiet_machine(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureReques
     monkeypatch.setattr(cleanup.Processes, "refresh", refresh)
 
 
+@pytest.fixture(autouse=True)
+def no_machine_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A command line without --config or --log-dir finds an empty home, never this machine's settings."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+
+
 @pytest.fixture
 def base(tmp_path: Path) -> Path:
     path = Path(os.path.realpath(tmp_path))
@@ -507,8 +514,13 @@ def test_marks_from_inventory(base: Path) -> None:
 
 
 def test_assumed_inventory_cannot_reap(base: Path) -> None:
+    old = folder(base, "old")
+    inventory = put(base / "list.tsv", f"class\tsize\tpath\nA\t1\t{old}\n")
+    settings = put(base / "config.json", json.dumps({"artefact_roots": [str(base / "root")]}))
+    args = ["--config", str(settings), "run", "--reap", "--log-dir", str(base / "logs")]
     with pytest.raises(SystemExit):
-        cleanup.main(["run", "--reap", "--assume-inventory", "x"])
+        cleanup.main([*args, "--assume-inventory", str(inventory)])
+    assert old.exists()
 
 
 def test_scheduled_job_is_a_dry_run_unless_asked(base: Path) -> None:
