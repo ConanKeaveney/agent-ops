@@ -1182,3 +1182,92 @@ def test_making_writable_leaves_a_mounted_volume_alone(
     assert stat.S_IMODE(volume.stat().st_mode) == 0o500
     volume.chmod(0o700)
     assert stat.S_IMODE((volume / "inner").stat().st_mode) == 0o500
+
+
+def test_failed_delete_leaves_a_status_line_until_a_clean_run(base: Path) -> None:
+    tree = base / "root" / "work" / "__pycache__"
+    stuck = put(tree / "m.cpython-39.pyc")
+    status = base / "logs" / "LAST-FAILURE.txt"
+    os.chflags(stuck, stat.UF_IMMUTABLE)
+    try:
+        assert run_reap(base) == 1
+        line = status.read_text()
+        assert "1 deletes failed" in line and str(tree) in line and line.count("\n") == 1
+    finally:
+        os.chflags(stuck, 0)
+    assert run_reap(base) == 0
+    assert not status.exists()
+
+
+def test_run_that_stops_leaves_a_status_line(base: Path) -> None:
+    put(base / "registry.json", "{")
+    with pytest.raises(SystemExit):
+        run_reap(base, registry=str(base / "registry.json"))
+    assert "cannot read the marker registry" in (base / "logs" / "LAST-FAILURE.txt").read_text()
+
+
+def test_dry_run_leaves_the_status_line_alone(base: Path) -> None:
+    status = put(base / "logs" / "LAST-FAILURE.txt", "earlier\n")
+    settings = put(base / "config.json", json.dumps({"artefact_roots": [str(base / "root")]}))
+    args = ["--config", str(settings), "run", "--log-dir", str(base / "logs")]
+    assert cleanup.main(args) == 0
+    assert status.read_text() == "earlier\n"
+    put(base / "registry.json", "{")
+    settings.write_text(json.dumps({"artefact_roots": [], "registry": str(base / "registry.json")}))
+    with pytest.raises(SystemExit):
+        cleanup.main(args)
+    assert status.read_text() == "earlier\n"
+
+
+def two_expired(base: Path) -> Path:
+    folder(base, "one", "rebuildable")
+    folder(base, "two", "rebuildable")
+    return put(base / "logs" / "LAST-FAILURE.txt", "earlier\n")
+
+
+def test_run_stopped_by_the_byte_cap_keeps_the_earlier_note(base: Path) -> None:
+    status = two_expired(base)
+    assert run_reap(base, max_gb=20000 / cleanup.GIB) == 0
+    assert len(list((base / "root").iterdir())) == 1
+    assert status.read_text() == "earlier\n"
+    assert run_reap(base) == 0
+    assert not status.exists()
+
+
+@pytest.mark.parametrize("stage", ["survey", "delete"])
+def test_run_stopped_by_its_deadline(base: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    status = two_expired(base)
+
+    def late(*_: object) -> None:
+        raise cleanup.Deadline()
+
+    monkeypatch.setattr(cleanup.Cleaner, "scan" if stage == "survey" else "still_safe", late)
+    assert run_reap(base) == 0
+    assert status.read_text() == "earlier\n"
+    status.unlink()
+    assert run_reap(base) == 0
+    assert "deadline" in status.read_text() and status.read_text().count("\n") == 1
+
+
+@pytest.mark.parametrize("message", ["failed", None])
+@pytest.mark.parametrize("linked", ["note", "folder"])
+def test_the_note_is_never_reached_through_a_link(base: Path, linked: str, message: str | None) -> None:
+    other = put(base / "other" / "LAST-FAILURE.txt", "theirs\n")
+    logs = base / "logs"
+    if linked == "folder":
+        logs.symlink_to(other.parent)
+    else:
+        logs.mkdir()
+        (logs / "LAST-FAILURE.txt").symlink_to(other)
+    cleanup.set_note(logs, message)
+    assert other.read_text() == "theirs\n"
+    assert (logs if linked == "folder" else logs / "LAST-FAILURE.txt").is_symlink()
+
+
+def test_a_planted_temporary_link_is_not_written_through(base: Path) -> None:
+    other = put(base / "other", "theirs\n")
+    (base / "logs").mkdir()
+    (base / "logs" / "LAST-FAILURE.txt.tmp").symlink_to(other)
+    cleanup.set_note(base / "logs", "failed")
+    assert other.read_text() == "theirs\n"
+    assert "failed" in (base / "logs" / "LAST-FAILURE.txt").read_text()
