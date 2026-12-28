@@ -4,13 +4,35 @@
 
 ## Rules
 
-- **Worktrees** under `<repo>/.claude/worktrees`: removed with `git worktree remove`, never `--force`, and the branch stays. All must hold: clean (ignored files only if they are build output), `HEAD` is on the remote, not locked, no process uses it, idle 3 days.
+- **Worktrees** under `<repo>/.claude/worktrees`: removed with `git worktree remove`, never `--force`, and the branch stays. All must hold: clean (ignored files only if they are build output), `HEAD` is on the remote, no commit is kept only by the worktree's own history or refs, not locked, no process uses it, idle 3 days.
 - **Lanes** (`lane-N`): never removed. Their build output goes only with no claim and no live build lease.
-- **Build output** (`target`, `target-*`, `node_modules`, `.venv`, `__pycache__`) in worktrees, lanes and artefact roots: deleted when untracked, unused and idle 2 days.
-- **Artefact folders**: a folder is deleted whole only with a `.artefact.json` marker that says `rebuildable`, an `expires` date that has arrived, an inactive owner session and no process using it. It is kept if it holds a git checkout, a mounted volume, a protected name, or a marked folder that is not itself expired and rebuildable.
+- **Build output** in worktrees, lanes and artefact roots: deleted when untracked, unused and idle 2 days. A folder counts only with its tool's signature, else it is left and reported: `target`, `target-*` hold `CACHEDIR.TAG` or `.rustc_info.json`; `.venv` holds `pyvenv.cfg`; `node_modules` sits beside a `package.json`; `__pycache__` holds only `.pyc` files.
+- **Artefact folders**: a folder is deleted whole only with a `.artefact.json` marker that says `rebuildable`, an `expires` date that has arrived, an inactive owner session and no process using it. It is kept if it holds a git checkout or a marked folder that is not itself expired and rebuildable.
 - **No marker** means never deleted. The report lists it as unrecorded.
-- **Never deleted**: `~/.tobar`; folders starting `v2-` or `v3-` or containing `private`, `keys`, `truth`, `sealed`, `holdout`, `grading` or `off-limits` (not applied inside build output); `only-copy` and `sealed` folders; the config's `never_paths` and `never_words`; anything outside the configured repositories and roots. Links are not followed.
+
+### Before any tree is deleted
+
+The whole tree is walked, and it is kept if it holds:
+
+- a **protected name**, file or folder: starting `v2-` or `v3-`, or containing `private`, `keys`, `truth`, `sealed`, `holdout`, `grading`, `off-limits` or a configured word;
+- a **link that points out of the tree**. The one exception is a virtualenv's own `bin/python*` link to an interpreter;
+- a `.venv` with no package list beside it (`requirements*`, `pyproject.toml`, `Pipfile`, `uv.lock`, `poetry.lock`, `pdm.lock`): "environment without a recipe";
+- a mounted volume.
+
+Names are not checked where a package tool chooses them. These are the only layouts:
+
+| Layout | Names not checked |
+|---|---|
+| Signed cargo target | At and below `deps`, `build`, `.fingerprint`, `incremental` or `examples` `/<name>-<hash>` |
+| Virtualenv | Below `lib/python*/site-packages/<package>/` |
+| `node_modules` | Below a `<package>/` or `@scope/<package>/` that has a `package.json` |
+| `__pycache__` | `<module>.*.pyc` whose `<module>.py` is beside the cache |
+
+### Also
+
+- **Never deleted**: `~/.tobar`; anything below a protected folder name; `only-copy` and `sealed` folders; the config's `never_paths`; anything outside the configured repositories and roots. Links are not followed. Roots must be on the local volume that holds your home folder.
 - **Limits**: 50 GB and 30 minutes a run. Every item is checked again just before it is deleted. If processes cannot be listed, nothing is deleted.
+- **Failures**: a delete that fails or times out is logged, makes the run exit 1 and is remembered in `pending.json`. The next run tries it again without the idle wait. Markers and signatures are deleted last. A worktree whose folder remains stays registered; tracked files that the failed removal deleted are restored before the retry.
 
 Sizes are allocated blocks. Copy-on-write clones make the real gain smaller.
 

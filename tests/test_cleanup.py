@@ -6,6 +6,7 @@ import datetime
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -113,6 +114,7 @@ def worktree(repo: Path, name: str, push: bool = True) -> Path:
 def target(tree: Path) -> Path:
     path = tree / "target"
     (path / "debug").mkdir(parents=True)
+    (path / "CACHEDIR.TAG").write_text("")
     (path / "debug" / "unit").write_bytes(b"x" * 8192)
     return path
 
@@ -318,10 +320,8 @@ def test_symlinks_out_of_the_roots_are_not_followed(base: Path) -> None:
     mark(outside, "rebuildable")
     (base / "root" / "link").symlink_to(outside)
     old = folder(base, "old", "rebuildable")
-    (old / "link").symlink_to(outside)
     cleaner = reap(config(base))
     assert {i.path for i in cleaner.selected} == {str(old)}
-    assert not old.exists()
     assert (outside / "precious").exists()
 
 
@@ -389,7 +389,7 @@ def test_folder_used_by_a_live_process_survives(base: Path, how: str) -> None:
 @pytest.mark.parametrize(
     "name,proof",
     [
-        ("target", "debug"),
+        ("target", ".rustc_info.json"),
         ("target-x", "CACHEDIR.TAG"),
         (".venv", "pyvenv.cfg"),
         ("node_modules", ""),
@@ -399,6 +399,8 @@ def test_folder_used_by_a_live_process_survives(base: Path, how: str) -> None:
 def test_build_output_is_deleted_and_the_folder_stays(base: Path, name: str, proof: str) -> None:
     work = folder(base, "work")
     (work / name).mkdir()
+    (work / "package.json").write_text("{}")
+    (work / "requirements.txt").write_text("")
     if proof:
         (work / name / proof).write_text("")
     reap(config(base))
@@ -406,7 +408,9 @@ def test_build_output_is_deleted_and_the_folder_stays(base: Path, name: str, pro
 
 
 def test_top_level_build_output_is_deleted(base: Path) -> None:
-    out = folder(base, "node_modules")
+    out = base / "root" / "target"
+    out.mkdir()
+    (out / "CACHEDIR.TAG").write_text("")
     reap(config(base))
     assert not out.exists()
 
@@ -419,14 +423,14 @@ def test_folder_only_named_like_build_output_survives(base: Path) -> None:
 
 
 def test_recent_build_output_survives(base: Path) -> None:
-    out = folder(base, "work/node_modules")
+    out = node_modules(base, "work")
     reap(config(base, build_idle_days=2))
     assert out.exists()
 
 
 @pytest.mark.parametrize("parent", ["v2-run", "kept"])
 def test_build_output_in_a_protected_folder_survives(base: Path, parent: str) -> None:
-    out = folder(base, f"{parent}/node_modules")
+    out = node_modules(base, parent)
     if parent == "kept":
         mark(base / "root" / parent, "only-copy", "")
     reap(config(base))
@@ -443,6 +447,7 @@ def test_build_output_in_a_marked_lane_survives(base: Path, repo: Path) -> None:
 
 def test_tracked_build_output_survives(base: Path, repo: Path) -> None:
     tree = worktree(repo, "lane-1")
+    (tree / "package.json").write_text("{}")
     (tree / "node_modules").mkdir()
     (tree / "node_modules" / "vendored.js").write_text("x")
     git(tree, "add", "-f", "node_modules")
@@ -509,3 +514,288 @@ def test_assumed_inventory_cannot_reap(base: Path) -> None:
 def test_scheduled_job_is_a_dry_run_unless_asked(base: Path) -> None:
     job = cleanup.plist("/usr/bin/python3", base / "cleanup.py", "c.json", base, False)
     assert "--reap" not in job["ProgramArguments"]
+
+
+def node_modules(base: Path, parent: str) -> Path:
+    out = folder(base, f"{parent}/node_modules")
+    (out.parent / "package.json").write_text("{}")
+    return out
+
+
+def put(path: Path, text: str = "x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def cargo(parent: Path, name: str = "target") -> Path:
+    put(parent / name / "CACHEDIR.TAG")
+    return parent / name
+
+
+def venv(parent: Path, recipe: str = "requirements.txt") -> Path:
+    put(parent / ".venv" / "pyvenv.cfg")
+    if recipe:
+        put(parent / recipe)
+    return parent / ".venv"
+
+
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "target/release/sealed-run/answers",
+        "target/v2-set",
+        "target/release/deps/holdout/answers",
+        "target/release/truth.json",
+        "node_modules/holdout/answers",
+        "node_modules/pkg/answers",
+        "__pycache__/sealed.cpython-312.pyc",
+        ".venv/lib/sealed/answers",
+        ".venv/private-notes",
+    ],
+)
+def test_protected_names_inside_build_output_keep_all_of_it(base: Path, inside: str) -> None:
+    work = folder(base, "work")
+    top = inside.split("/")[0]
+    if top == "target":
+        cargo(work)
+    elif top == ".venv":
+        venv(work)
+    elif top == "node_modules":
+        put(work / "package.json", "{}")
+        if inside.endswith("pkg/answers"):
+            inside = "node_modules/sealed-pkg/answers"
+    kept = put(work / inside)
+    reap(config(base))
+    assert kept.exists()
+
+
+def test_build_folder_with_a_protected_name_is_kept(base: Path) -> None:
+    out = cargo(folder(base, "work"), "target-sealed")
+    reap(config(base))
+    assert out.exists()
+
+
+@pytest.mark.parametrize("kind", ["expired", "worktree"])
+def test_protected_file_keeps_the_whole_tree(base: Path, repo: Path, kind: str) -> None:
+    if kind == "expired":
+        tree = folder(base, "old", "rebuildable")
+        put(tree / "deep" / "answer-keys.json")
+        reap(config(base))
+    else:
+        tree = worktree(repo, "done")
+        put(tree / "deep" / "answer-keys.json")
+        git(tree, "add", "-A")
+        git(tree, "commit", "-qm", "keys")
+        git(tree, "push", "-q", "origin", "done")
+        reap(repo_config(base, repo))
+    assert (tree / "deep" / "answer-keys.json").exists()
+
+
+@pytest.mark.parametrize(
+    "inside",
+    [
+        "target/debug/build/openssl-sys-0123456789abcdef/out/private.rs",
+        "target/debug/.fingerprint/truthy-0123456789abcdef/lib",
+        "target/debug/deps/libkeys-0123456789abcdef.rlib",
+        "target/debug/incremental/keys-1a2b3c4d5e6f7/s-x/dep-graph.bin",
+        ".venv/lib/python3.9/site-packages/numpy/testing/_private/utils.py",
+        "node_modules/pkg/lib/private/keys.js",
+        "node_modules/@scope/pkg/keys.js",
+    ],
+)
+def test_names_chosen_by_a_package_tool_do_not_keep_it(base: Path, inside: str) -> None:
+    work = folder(base, "work")
+    top = inside.split("/")[0]
+    if top == "target":
+        cargo(work)
+    elif top == ".venv":
+        venv(work)
+    else:
+        put(work / "package.json", "{}")
+        put(work / "node_modules" / "pkg" / "package.json", "{}")
+        put(work / "node_modules" / "@scope" / "pkg" / "package.json", "{}")
+    put(work / inside)
+    reap(config(base))
+    assert not (work / top).exists()
+
+
+def test_compiled_copy_of_a_private_module_does_not_keep_the_cache(base: Path) -> None:
+    work = folder(base, "work")
+    put(work / "private.py")
+    put(work / "__pycache__" / "private.cpython-39.pyc")
+    reap(config(base))
+    assert not (work / "__pycache__").exists()
+
+
+@pytest.mark.parametrize(
+    "inside", ["target/debug/tool", "target/release/tool", "node_modules/a.js", "__pycache__/notes.txt", ".venv/a"]
+)
+def test_folder_without_the_tool_signature_is_left_and_reported(base: Path, inside: str) -> None:
+    work = folder(base, "work")
+    kept = put(work / inside)
+    cleaner = reap(config(base))
+    assert kept.exists()
+    out = str(work / inside.split("/")[0])
+    assert [why for path, _, why in cleaner.kept if path == out] == [
+        "named like build output but lacks the tool's signature"
+    ]
+
+
+@pytest.mark.parametrize("kind", ["build", "expired", "worktree"])
+def test_link_out_of_the_tree_keeps_it(base: Path, repo: Path, kind: str) -> None:
+    outside = put(base / "release-build")
+    if kind == "build":
+        tree = cargo(folder(base, "work"))
+        cfg = config(base)
+    elif kind == "expired":
+        tree = folder(base, "old", "rebuildable")
+        cfg = config(base)
+    else:
+        tree = worktree(repo, "lane-1") / "target"
+        cargo(tree.parent)
+        cfg = repo_config(base, repo)
+    tree.mkdir(exist_ok=True)
+    (tree / "pin").symlink_to(outside)
+    cleaner = reap(cfg)
+    assert (tree / "pin").is_symlink()
+    assert any(why.startswith("link out of the tree") for _, _, why in cleaner.kept)
+
+
+def test_the_interpreter_links_of_a_venv_do_not_keep_it(base: Path) -> None:
+    work = folder(base, "work")
+    env = venv(work)
+    interpreter = put(base / "python3.9")
+    (env / "bin").mkdir()
+    (env / "bin" / "python3").symlink_to(interpreter)
+    reap(config(base))
+    assert not env.exists() and interpreter.exists()
+
+
+@pytest.mark.parametrize("item", ["build", "expired"])
+def test_environment_without_a_recipe_is_kept(base: Path, item: str) -> None:
+    work = folder(base, "work", "rebuildable" if item == "expired" else "")
+    env = venv(work, recipe="")
+    cleaner = reap(config(base))
+    assert env.exists()
+    assert "environment without a recipe" in [why for _, _, why in cleaner.kept]
+
+
+@pytest.mark.parametrize("recipe", ["requirements-dev.txt", "uv.lock", "pyproject.toml"])
+def test_environment_with_a_recipe_goes(base: Path, recipe: str) -> None:
+    env = venv(folder(base, "work"), recipe)
+    reap(config(base))
+    assert not env.exists()
+
+
+def run_reap(base: Path, **extra: Any) -> int:
+    settings = base / "config.json"
+    data = {"artefact_roots": [str(base / "root")], "lease_dir": str(base / "leases"), "build_idle_days": 0}
+    data.update(extra)
+    settings.write_text(json.dumps(data))
+    return cleanup.main(["--config", str(settings), "run", "--reap", "--log-dir", str(base / "logs")])
+
+
+@pytest.mark.parametrize("item", ["expired", "build"])
+def test_failed_delete_is_reported_and_retried(base: Path, item: str) -> None:
+    if item == "expired":
+        tree = folder(base, "old", "rebuildable")
+    else:
+        tree = cargo(folder(base, "work"))
+    stuck = put(tree / "stuck" / "file").parent
+    stuck.chmod(0o500)
+    try:
+        assert run_reap(base) == 1
+        assert "FAILED to delete" in (base / "logs" / "cleanup.log").read_text()
+        assert json.loads((base / "logs" / "pending.json").read_text()) == [str(tree)]
+    finally:
+        stuck.chmod(0o700)
+    assert run_reap(base, build_idle_days=2) == 0
+    assert not tree.exists()
+    assert json.loads((base / "logs" / "pending.json").read_text()) == []
+
+
+def test_timed_out_delete_is_a_failure(base: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    old = folder(base, "old", "rebuildable")
+
+    def stall(path: str) -> None:
+        raise cleanup.Deadline()
+
+    monkeypatch.setattr(cleanup, "remove_tree", stall)
+    assert run_reap(base) == 1
+    assert old.exists()
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_failed_worktree_removal(base: Path, repo: Path, monkeypatch: pytest.MonkeyPatch, gone: bool) -> None:
+    tree = worktree(repo, "done")
+    real_git = cleanup.git
+
+    def failing(where: str, *args: str, timeout: float = 60) -> tuple[int, str]:
+        if args[:2] == ("worktree", "remove"):
+            if gone:
+                shutil.rmtree(tree)
+            else:
+                (tree / "done.txt").unlink()
+            return 127, ""
+        return real_git(where, *args, timeout=timeout)
+
+    monkeypatch.setattr(cleanup, "git", failing)
+    assert run_reap(base, repos=[str(repo)], artefact_roots=[], worktree_idle_days=0) == 1
+    assert (str(tree) in git(repo, "worktree", "list")) is not gone
+    monkeypatch.setattr(cleanup, "git", real_git)
+    assert run_reap(base, repos=[str(repo)], artefact_roots=[], worktree_idle_days=3) == 0
+    assert not tree.exists()
+
+
+def test_earlier_failure_that_cannot_be_retried_stays_a_failure(base: Path, repo: Path) -> None:
+    tree = worktree(repo, "done")
+    (tree / "done.txt").write_text("changed")
+    put(base / "logs" / "pending.json", json.dumps([str(tree)]))
+    assert run_reap(base, repos=[str(repo)], artefact_roots=[]) == 1
+    assert (tree / "done.txt").read_text() == "changed"
+
+
+@pytest.mark.parametrize("how", ["detached", "private-ref"])
+def test_worktree_keeping_commits_only_it_can_reach_survives(base: Path, repo: Path, how: str) -> None:
+    tree = worktree(repo, "done")
+    git(tree, "checkout", "-q", "--detach")
+    put(tree / "extra.txt")
+    git(tree, "add", "-A")
+    git(tree, "commit", "-qm", "only here")
+    if how == "private-ref":
+        git(tree, "update-ref", "refs/worktree/saved", "HEAD")
+        git(tree, "reflog", "expire", "--expire=all", "--all")
+    git(tree, "checkout", "-q", "done")
+    reap(repo_config(base, repo))
+    assert tree.exists()
+
+
+@pytest.mark.parametrize("fault", ["other-volume", "network"])
+def test_root_off_the_local_home_volume_is_refused(base: Path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    root = str(base / "root")
+    if fault == "network":
+        monkeypatch.setattr(cleanup, "mounts", lambda: [("/", True), (str(base), False)])
+    else:
+        real_stat = os.stat
+
+        def stat_elsewhere(path: Any, *args: Any, **kwargs: Any) -> Any:
+            found = real_stat(path, *args, **kwargs)
+            if str(path) != root:
+                return found
+            return os.stat_result((*found[:2], found.st_dev + 1, *found[3:10]))
+
+        monkeypatch.setattr(cleanup.os, "stat", stat_elsewhere)
+    with pytest.raises(SystemExit):
+        cleanup.Config({"artefact_roots": [root]})
+
+
+def test_data_volume_alias_is_refused() -> None:
+    with pytest.raises(SystemExit):
+        cleanup.Config({"artefact_roots": ["/System/Volumes/Data"]})
+
+
+def test_marked_folder_below_a_protected_name_survives(base: Path) -> None:
+    path = folder(base, "v2-run/inner", "rebuildable")
+    reap(config(base))
+    assert (path / "data.bin").exists()

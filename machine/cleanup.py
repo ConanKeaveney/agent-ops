@@ -35,6 +35,11 @@ KINDS = ("rebuildable", "only-copy", "sealed")
 PROTECTED_PREFIXES = ("v2-", "v3-")
 PROTECTED_WORDS = ("private", "keys", "truth", "sealed", "holdout", "grading", "off-limits")
 LANE = re.compile(r"^lane-\d+$")
+CARGO_OUTPUT = ("deps", "build", ".fingerprint", "incremental", "examples")
+CARGO_UNIT = re.compile(r"-[0-9a-z]{13,}($|\.)")
+PACKAGE_LISTS = re.compile(r"^(requirements.*\.(txt|in|lock)|pyproject\.toml|Pipfile(\.lock)?|(uv|poetry|pdm)\.lock)$")
+SIGNATURES = ("CACHEDIR.TAG", ".rustc_info.json", "pyvenv.cfg")
+NOT_LOCAL = "refusing to use {}: it is not on the local home volume"
 GIB = 1024**3
 
 
@@ -72,6 +77,8 @@ class Config:
         for root in self.repos + self.roots:
             if under(real(home()), root) or any(under(root, n) for n in self.never_paths):
                 raise SystemExit(f"refusing to use {root} as a root")
+            if not on_local_home_volume(root):
+                raise SystemExit(NOT_LOCAL.format(root))
 
     @classmethod
     def load(cls, path: str) -> Config:
@@ -196,25 +203,125 @@ class Scan(NamedTuple):
     size: int
     newest: float
     builds: list[tuple[str, int, float]]
+    lookalikes: list[tuple[str, int]]
     markers: dict[str, Marker]
     blockers: list[str]
 
 
+def named_like_build_output(name: str) -> bool:
+    return name in ("node_modules", "__pycache__", ".venv", "target") or name.startswith("target-")
+
+
 def is_build_dir(name: str, path: str) -> bool:
-    if name in ("node_modules", "__pycache__"):
-        return True
+    """Named like build output and carrying the tool's own signature."""
+    if not named_like_build_output(name):
+        return False
+    if name == "node_modules":
+        return os.path.isfile(os.path.join(os.path.dirname(path), "package.json"))
+    if name == "__pycache__":
+        try:
+            return all(e.name.endswith(".pyc") and e.is_file(follow_symlinks=False) for e in os.scandir(path))
+        except OSError:
+            return False
     if name == ".venv":
         return os.path.isfile(os.path.join(path, "pyvenv.cfg"))
-    if name == "target" or name.startswith("target-"):
-        return any(
-            os.path.exists(os.path.join(path, n)) for n in ("CACHEDIR.TAG", ".rustc_info.json", "debug", "release")
-        )
+    return any(os.path.isfile(os.path.join(path, n)) for n in ("CACHEDIR.TAG", ".rustc_info.json"))
+
+
+def known_layout(parts: tuple[str, ...], path: str, layout: tuple[str, str] | None) -> bool:
+    """True where a package tool chooses the names, so that a never-list word in one means nothing.
+
+    `layout` is the nearest enclosing build directory or virtualenv; `parts` leads from it to `path`.
+    """
+    if layout is None:
+        return False
+    kind, top = layout
+    if kind == "cargo":
+        return any(a in CARGO_OUTPUT and CARGO_UNIT.search(b) for a, b in zip(parts, parts[1:]))
+    if kind == "venv":
+        return len(parts) > 4 and parts[0] == "lib" and parts[1].startswith("python") and parts[2] == "site-packages"
+    if kind == "node":
+        depth = 2 if parts and parts[0].startswith("@") else 1
+        return len(parts) > depth and os.path.isfile(os.path.join(top, *parts[:depth], "package.json"))
+    if kind == "pycache" and len(parts) == 1 and parts[0].endswith(".pyc"):
+        return os.path.isfile(os.path.join(os.path.dirname(top), parts[0].split(".")[0] + ".py"))
     return False
 
 
+def layout_of(path: str) -> tuple[str, str] | None:
+    name = os.path.basename(path)
+    if os.path.isfile(os.path.join(path, "pyvenv.cfg")):
+        return "venv", path
+    if is_build_dir(name, path):
+        return {"node_modules": "node", "__pycache__": "pycache"}.get(name, "cargo"), path
+    return None
+
+
+def interpreter_link(link: str, layout: tuple[str, str] | None) -> bool:
+    """A virtualenv's own bin/python links, which the venv tool makes and nobody places by hand."""
+    if not layout or layout[0] != "venv" or os.path.dirname(link) != os.path.join(layout[1], "bin"):
+        return False
+    return all(os.path.basename(p).lower().startswith("python") for p in (link, os.path.realpath(link)))
+
+
+def mounts() -> list[tuple[str, bool]]:
+    """(mount point, is local) for every mounted filesystem."""
+    out = []
+    for line in run_text(["/sbin/mount"])[1].splitlines():
+        found = re.match(r"^.+? on (.+) \((.*)\)$", line)
+        if found:
+            out.append((found.group(1), "local" in found.group(2).split(", ")))
+    return out
+
+
+def on_local_home_volume(path: str) -> bool:
+    if under(path, "/System/Volumes"):
+        return False
+    try:
+        if os.stat(path).st_dev != os.stat(home()).st_dev:
+            return False
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    holding = [m for m in mounts() if under(path, m[0]) or m[0] == "/"]
+    return bool(holding) and max(holding, key=lambda m: len(m[0]))[1]
+
+
+def remove_tree(top: str) -> None:
+    """Delete a tree, its marker and tool signatures last, so that a failed delete is judged the same way again."""
+    errors: list[str] = []
+
+    def note(_function: object, path: str, info: tuple[Any, ...]) -> None:
+        errors.append(f"{path}: {info[1]}")
+
+    last = []
+    for entry in list(os.scandir(top)):
+        if entry.name == MARKER or entry.name in SIGNATURES:
+            last.append(entry.path)
+        elif entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path, onerror=note)
+        else:
+            try:
+                os.unlink(entry.path)
+            except OSError as error:
+                errors.append(f"{entry.path}: {error}")
+    if errors:
+        raise OSError(f"{len(errors)} entries not deleted, first: {errors[0]}")
+    for path in last:
+        os.unlink(path)
+    os.rmdir(top)
+
+
 class Cleaner:
-    def __init__(self, config: Config, assumed: dict[str, Marker] | None = None) -> None:
+    def __init__(
+        self, config: Config, assumed: dict[str, Marker] | None = None, pending: set[str] | None = None
+    ) -> None:
         self.config = config
+        self.pending = pending or set()
+        self.pending_file: Path | None = None
+        self.failed: list[str] = []
+        self.reaping = False
         self.assumed = assumed or {}
         self.processes = Processes()
         self.today = datetime.date.today()
@@ -236,14 +343,13 @@ class Cleaner:
         """One walk of a tree: size, age, build directories, markers and what forbids deleting it whole."""
         device = os.lstat(top).st_dev
         builds: list[tuple[str, int, float]] = []
+        lookalikes: list[tuple[str, int]] = []
         markers: dict[str, Marker] = {}
         blockers: list[str] = []
 
         def walk(path: str, in_build: bool) -> tuple[int, float]:
             self.tick()
             size, newest = 0, 0.0
-            if not in_build and path != top and self.config.protected_name(os.path.basename(path)):
-                blockers.append("never-list name inside")
             marker = self.marker(path)
             if marker:
                 markers[path] = marker
@@ -264,18 +370,49 @@ class Cleaner:
                 if not stat.S_ISDIR(info.st_mode):
                     continue
                 if info.st_dev != device or os.path.ismount(entry.path):
-                    blockers.append("mounted volume inside")
-                    continue
+                    continue  # hazard() refuses a tree holding one
                 build = not in_build and is_build_dir(entry.name, entry.path)
                 inner_size, inner_newest = walk(entry.path, in_build or build)
                 if build:
                     builds.append((entry.path, inner_size + info.st_blocks * 512, max(inner_newest, info.st_mtime)))
+                elif not in_build and named_like_build_output(entry.name):
+                    lookalikes.append((entry.path, inner_size))
                 size += inner_size
                 newest = max(newest, inner_newest)
             return size, newest
 
         size, newest = walk(top, is_build_dir(os.path.basename(top), top))
-        return Scan(size, newest, builds, markers, blockers)
+        return Scan(size, newest, builds, lookalikes, markers, blockers)
+
+    def hazard(self, item: str) -> str | None:
+        """Why this tree may not be deleted: a protected name, a link out of it, or a venv nobody can rebuild."""
+        if self.config.protected_name(os.path.basename(item)):
+            return "never-list name"
+        stack: list[tuple[str, tuple[str, str] | None]] = [(item, layout_of(item))]
+        if os.path.basename(item) == ".venv" and not has_package_list(item):
+            return "environment without a recipe"
+        while stack:
+            self.tick()
+            folder, layout = stack.pop()
+            try:
+                entries = list(os.scandir(folder))
+            except OSError:
+                return "unreadable folder inside"
+            for entry in entries:
+                parts = tuple(os.path.relpath(entry.path, layout[1]).split(os.sep)) if layout else ()
+                if self.config.protected_name(entry.name) and not known_layout(parts, entry.path, layout):
+                    return f"never-list name inside: {os.path.relpath(entry.path, item)}"
+                if entry.is_symlink():
+                    inside = under(os.path.realpath(entry.path), item)
+                    if not inside and not interpreter_link(entry.path, layout):
+                        return f"link out of the tree: {os.path.relpath(entry.path, item)}"
+                elif entry.is_dir(follow_symlinks=False):
+                    if os.path.ismount(entry.path):
+                        return "mounted volume inside"
+                    if entry.name == ".venv" and not has_package_list(entry.path):
+                        return "environment without a recipe"
+                    stack.append((entry.path, layout_of(entry.path) or layout))
+        return None
 
     def keep(self, path: str, size: int, reason: str) -> None:
         self.kept.append((path, size, reason))
@@ -299,13 +436,13 @@ class Cleaner:
         marker = self.marker(path)
         if marker and marker.kind != "rebuildable":
             return f"marked {marker.kind}"
-        if self.age_days(newest) < self.config.build_idle_days:
+        if path not in self.pending and self.age_days(newest) < self.config.build_idle_days:
             return "recently changed"
         if git_tree:
             code, tracked = git(git_tree, "ls-files", "--", os.path.relpath(path, git_tree))
             if code != 0 or tracked.strip():
                 return "holds tracked files"
-        return self.processes.uses(path)
+        return self.hazard(path) or self.processes.uses(path)
 
     def nearest_git(self, path: str, root: str) -> str | None:
         folder = os.path.dirname(path)
@@ -316,6 +453,8 @@ class Cleaner:
         return None
 
     def builds(self, found: Scan, root: str, held: str | None = None, lane: Lane | None = None) -> None:
+        for path, size in found.lookalikes:
+            self.keep(path, size, "named like build output but lacks the tool's signature")
         for path, size, newest in found.builds:
             why = held or self.build_reason(path, newest, root, self.nearest_git(path, root))
             if why:
@@ -375,12 +514,12 @@ class Cleaner:
             return why
         if any(m.kind != "rebuildable" for m in found.markers.values()):
             return "holds a marked folder"
-        if "mounted volume inside" in found.blockers:
-            return "mounted volume inside"
         if "locked" in fields:
             return "locked worktree"
         if any(t["worktree"] != tree and under(t["worktree"], tree) for t in trees):
             return "holds another worktree"
+        if tree in self.pending and self.reaping and not restore_deleted(tree):
+            return "an earlier removal failed and left other changes"
         code, status = git(tree, "status", "--porcelain=v1", "-z", "--ignored=traditional", "-uall")
         if code != 0:
             return "git status failed"
@@ -407,13 +546,24 @@ class Cleaner:
         code, ahead = git(tree, "rev-list", "-n1", "HEAD", "--not", *pushed)
         if code != 0 or ahead.strip():
             return "commits not on the remote"
+        code, logged = git(tree, "log", "-g", "--format=%H", "HEAD")
+        code2, private = git(
+            tree, "for-each-ref", "--format=%(objectname)", "refs/worktree", "refs/bisect", "refs/rewritten"
+        )
+        own = sorted(set(logged.split()) | set(private.split()))
+        if code != 0 or code2 != 0:
+            return "cannot read the worktree's history"
+        if own:
+            code, lost = git(tree, "rev-list", "-n1", *own, "--not", *pushed, "--branches", "--tags", "--remotes")
+            if code != 0 or lost.strip():
+                return "holds commits that only this worktree keeps"
         newest = found.newest
         for name in ("HEAD", "index", "logs/HEAD"):
             with contextlib.suppress(OSError):
                 newest = max(newest, os.stat(os.path.join(gitdir, name)).st_mtime)
-        if self.age_days(newest) < self.config.worktree_idle_days:
+        if tree not in self.pending and self.age_days(newest) < self.config.worktree_idle_days:
             return "recently used"
-        return self.processes.uses(tree)
+        return self.hazard(tree) or self.processes.uses(tree)
 
     def scan_repo(self, repo: str) -> None:
         if not os.path.isdir(repo):
@@ -488,7 +638,7 @@ class Cleaner:
             return "git checkout"
         if any(self.owner_active(m.owner) for m in found.markers.values()):
             return "owner session is active"
-        return self.processes.uses(path)
+        return self.hazard(path) or self.processes.uses(path)
 
     def judge(self, folder: str, root: str, found: Scan) -> None:
         marker = found.markers[folder]
@@ -535,7 +685,9 @@ class Cleaner:
                 inner = self.scan(folder, root)
                 accounted += inner.size
                 self.judge(folder, root, inner)
-            rest = Scan(0, 0, [b for b in found.builds if not any(under(b[0], o) for o in outer)], {}, [])
+            builds = [b for b in found.builds if not any(under(b[0], o) for o in outer)]
+            lookalikes = [b for b in found.lookalikes if not any(under(b[0], o) for o in outer)]
+            rest = Scan(0, 0, builds, lookalikes, {}, [])
             before = len(self.selected)
             self.builds(rest, root)
             accounted += sum(i.size for i in self.selected[before:])
@@ -567,16 +719,40 @@ class Cleaner:
             if item.path not in found.markers:
                 return "marker gone"
             return self.artefact_reason(item.path, item.root, found)
-        if "mounted volume inside" in found.blockers:
-            return "mounted volume inside"
         if any(m.kind != "rebuildable" for m in found.markers.values()):
             return "holds a marked folder"
         if item.lane and self.lane_held(item.lane):
             return self.lane_held(item.lane)
         return self.build_reason(item.path, found.newest, item.root, self.nearest_git(item.path, item.root))
 
+    def remember(self, path: str, failing: bool) -> None:
+        """Record a delete before it starts, so that a killed or failed one is tried again."""
+        (self.pending.add if failing else self.pending.discard)(path)
+        if self.pending_file:
+            self.pending_file.write_text(json.dumps(sorted(self.pending)))
+
+    def delete(self, item: Item) -> str | None:
+        """Delete one item. Returns what went wrong, or None."""
+        self.remember(item.path, True)
+        try:
+            if item.rule == "worktree":
+                code, _ = git(item.root, "worktree", "remove", item.path, timeout=600)
+                if code != 0:
+                    if not os.path.lexists(item.path):
+                        git(item.root, "worktree", "prune")
+                    return "git worktree remove failed or timed out; left registered if the folder remains"
+            else:
+                remove_tree(item.path)
+        except OSError as error:
+            return str(error)
+        self.remember(item.path, False)
+        return None
+
     def reap(self, log: logging.Logger) -> tuple[int, int]:
         count = total = 0
+        for path in sorted(self.pending):
+            if not os.path.lexists(path):
+                self.remember(path, False)
         for item in self.selected:
             try:
                 self.tick()
@@ -591,22 +767,43 @@ class Cleaner:
                     if why:
                         log.info("skip (%s): %s", why, item.path)
                         continue
-                    if item.rule == "worktree":
-                        if git(item.root, "worktree", "remove", item.path, timeout=600)[0] != 0:
-                            log.info("git refused to remove: %s", item.path)
-                            continue
-                    else:
-                        shutil.rmtree(item.path)
+                    error = self.delete(item)
             except Deadline:
                 log.info("deadline reached: stopping")
                 break
-            except OSError as error:
-                log.info("failed: %s: %s", item.path, error)
+            except OSError as problem:
+                error = str(problem)
+            if error:
+                self.failed.append(item.path)
+                log.error("FAILED to delete %s: %s", item.path, error)
                 continue
             count += 1
             total += item.size
             log.info("deleted %s %s %s", item.rule, gib(item.size), item.path)
+        for path in sorted(self.pending - set(self.failed)):
+            why = next((w for p, _, w in self.kept if p == path), "not selected this time")
+            self.failed.append(path)
+            log.error("FAILED earlier and still there (%s): %s", why, path)
         return count, total
+
+
+def has_package_list(venv: str) -> bool:
+    try:
+        return any(PACKAGE_LISTS.match(name) for name in os.listdir(os.path.dirname(venv)))
+    except OSError:
+        return False
+
+
+def restore_deleted(tree: str) -> bool:
+    """Put back tracked files that a stopped removal deleted. False when the tree differs in any other way."""
+    code, top = git(tree, "rev-parse", "--show-toplevel")
+    if code != 0 or real(top.strip()) != tree:
+        return False
+    code, status = git(tree, "status", "--porcelain=v1", "-z", "-uno")
+    changed = [e for e in status.split("\0") if e]
+    if code != 0 or any(not e.startswith(" D ") for e in changed):
+        return False
+    return not changed or git(tree, "checkout", "--", ".", timeout=600)[0] == 0
 
 
 class Lane(NamedTuple):
@@ -653,6 +850,12 @@ def report(cleaner: Cleaner, log: logging.Logger, path: Path) -> None:
     log.info("unrecorded (no marker, never deleted): %s", gib(sum(u[1] for u in cleaner.unrecorded)))
     for folder, size, newest in sorted(cleaner.unrecorded, key=lambda u: -u[1])[:10]:
         log.info("  %9s  %4.0fd  %s", gib(size), cleaner.age_days(newest), folder)
+    safety: dict[str, list[int]] = collections.defaultdict(list)
+    for _, size, why in cleaner.kept:
+        if why.startswith(("never-list name", "link out", "environment without", "named like build")):
+            safety[why.split(":")[0]].append(size)
+    for why, sizes in sorted(safety.items()):
+        log.info("left for safety: %s: %d, %s", why, len(sizes), gib(sum(sizes)))
     for note in cleaner.notes:
         log.info("note: %s", note)
     lines = ["action\trule\tbytes\tpath\treason"]
@@ -700,6 +903,11 @@ def read_inventory(path: str, config: Config) -> tuple[dict[str, Marker], list[t
     return markers, skipped
 
 
+def on_alarm(_number: int, _frame: object) -> None:
+    """Raise, so that a stuck delete is logged and counted as a failure instead of killing the process."""
+    raise Deadline()
+
+
 def command_run(args: argparse.Namespace) -> int:
     if args.reap and args.assume_inventory:
         raise SystemExit("--assume-inventory is for dry runs only")
@@ -714,19 +922,29 @@ def command_run(args: argparse.Namespace) -> int:
         except OSError:
             print("another run is active")
             return 0
+        signal.signal(signal.SIGALRM, on_alarm)
         signal.alarm(int(config.deadline_s) + 600)
         log = logger(folder)
         started = time.monotonic()
         assumed = read_inventory(args.assume_inventory, config)[0] if args.assume_inventory else None
-        cleaner = Cleaner(config, assumed)
+        pending_file = folder / "pending.json"
+        try:
+            pending = set(json.loads(pending_file.read_text()))
+        except (OSError, ValueError):
+            pending = set()
+        cleaner = Cleaner(config, assumed, pending)
+        cleaner.reaping = args.reap
         mode = "REAP" if args.reap else "DRY RUN"
         free = shutil.disk_usage(str(home())).free
         log.info("start %s, %s free", mode, gib(free))
         cleaner.survey()
         report(cleaner, log, folder / "last-report.tsv")
+        for path in sorted(pending):
+            log.info("an earlier delete did not finish: %s", path)
         if args.reap:
+            cleaner.pending_file = pending_file
             count, total = cleaner.reap(log)
-            log.info("deleted %d items, %s", count, gib(total))
+            log.info("deleted %d items, %s; %d failures", count, gib(total), len(cleaner.failed))
         log.info(
             "end %s after %.0fs, %s free (before %s)",
             mode,
@@ -735,7 +953,7 @@ def command_run(args: argparse.Namespace) -> int:
             gib(free),
         )
         signal.alarm(0)
-    return 0
+    return 1 if cleaner.failed else 0
 
 
 def command_mark(args: argparse.Namespace) -> int:
