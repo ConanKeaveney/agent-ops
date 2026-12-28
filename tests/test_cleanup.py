@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -766,14 +767,14 @@ def test_failed_delete_is_reported_and_retried(base: Path, item: str) -> None:
         tree = folder(base, "old", "rebuildable")
     else:
         tree = cargo(folder(base, "work"))
-    stuck = put(tree / "stuck" / "file").parent
-    stuck.chmod(0o500)
+    stuck = put(tree / "stuck" / "file")
+    os.chflags(stuck, stat.UF_IMMUTABLE)
     try:
         assert run_reap(base) == 1
         assert "FAILED to delete" in (base / "logs" / "cleanup.log").read_text()
         assert json.loads((base / "logs" / "pending.json").read_text()) == [str(tree)]
     finally:
-        stuck.chmod(0o700)
+        os.chflags(stuck, 0)
     assert run_reap(base, build_idle_days=2) == 0
     assert not tree.exists()
     assert json.loads((base / "logs" / "pending.json").read_text()) == []
@@ -863,3 +864,144 @@ def test_marked_folder_below_a_protected_name_survives(base: Path) -> None:
     path = folder(base, "v2-run/inner", "rebuildable")
     reap(config(base))
     assert (path / "data.bin").exists()
+
+
+@pytest.fixture
+def frozen() -> Any:
+    """Make folders read-only for one test, and writable again so the temporary folder can be removed."""
+    made: list[Path] = []
+
+    def freeze(*folders: Path) -> None:
+        for path in folders:
+            path.chmod(0o500)
+            made.append(path)
+
+    yield freeze
+    for path in made:
+        if path.exists():
+            path.chmod(0o700)
+
+
+def settings_file(base: Path) -> Path:
+    return put(base / "conf" / "cleanup.json", json.dumps({"artefact_roots": [str(base / "root")]}))
+
+
+def mark_from(base: Path, *folders: Path) -> None:
+    rows = "".join(f"A\t1\t{f}\n" for f in folders)
+    inventory = put(base / "list.tsv", "class\tsize\tpath\n" + rows)
+    cleanup.main(["--config", str(settings_file(base)), "mark-from-inventory", str(inventory), "--apply"])
+
+
+def registry_config(base: Path, entries: dict[Path, tuple[str, str]], **extra: Any) -> cleanup.Config:
+    body = {str(path): {"kind": kind, "expires": expires or None} for path, (kind, expires) in entries.items()}
+    registry = put(base / "registry.json", json.dumps(body))
+    return config(base, registry=str(registry), **extra)
+
+
+def test_marking_goes_on_past_a_folder_it_cannot_write(
+    base: Path, frozen: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stuck, fine = folder(base, "a-stuck"), folder(base, "b-fine")
+    frozen(stuck)
+    mark_from(base, stuck, fine, base / "root" / "gone")
+    out = capsys.readouterr().out
+    assert "written 1, registered centrally 1, skipped 1" in out and "1\tmissing" in out
+    assert cleanup.read_marker(str(fine)) and not (stuck / cleanup.MARKER).exists()
+    assert list(json.loads((base / "conf" / "registry.json").read_text())) == [str(stuck)]
+    mark_from(base, stuck)
+    assert "already marked" in capsys.readouterr().out
+
+
+def test_registered_folder_is_deleted_and_forgotten(base: Path) -> None:
+    old = folder(base, "old")
+    reap(registry_config(base, {old: ("rebuildable", YESTERDAY)}))
+    assert not old.exists()
+    assert json.loads((base / "registry.json").read_text()) == {}
+
+
+@pytest.mark.parametrize(
+    "name,kind,expires",
+    [
+        ("v2-run", "rebuildable", YESTERDAY),
+        ("only", "only-copy", ""),
+        ("later", "rebuildable", TOMORROW),
+        ("never", "rebuildable", YESTERDAY),
+    ],
+)
+def test_registry_follows_the_marker_rules(base: Path, name: str, kind: str, expires: str) -> None:
+    path = folder(base, name)
+    never = [str(path)] if name == "never" else []
+    reap(registry_config(base, {path: (kind, expires)}, never_paths=never))
+    assert (path / "data.bin").exists()
+
+
+def test_marker_in_the_folder_wins_over_the_registry(base: Path) -> None:
+    kept = folder(base, "kept", "only-copy")
+    goes = folder(base, "goes", "rebuildable")
+    reap(registry_config(base, {kept: ("rebuildable", YESTERDAY), goes: ("only-copy", "")}))
+    assert kept.exists() and not goes.exists()
+
+
+def test_broken_registry_stops_the_run(base: Path) -> None:
+    put(base / "registry.json", "{")
+    with pytest.raises(SystemExit):
+        cleanup.Cleaner(config(base, registry=str(base / "registry.json")))
+
+
+def test_read_only_tree_is_deleted(base: Path, frozen: Any) -> None:
+    old = folder(base, "old", "rebuildable")
+    put(old / "a" / "b" / "file")
+    frozen(old / "a" / "b", old / "a", old)
+    reap(config(base))
+    assert not old.exists()
+
+
+def test_making_a_tree_writable_stays_inside_it(base: Path, frozen: Any) -> None:
+    outside, tree = base / "outside", base / "tree"
+    outside.mkdir()
+    (tree / "inner").mkdir(parents=True)
+    (tree / "link").symlink_to(outside)
+    frozen(outside, tree / "inner")
+    cleanup.make_writable(str(tree))
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+    assert stat.S_IMODE((tree / "inner").stat().st_mode) == 0o700
+
+
+def test_build_output_under_a_read_only_parent_is_left(base: Path, frozen: Any) -> None:
+    out = put(base / "root" / "work" / "frozen" / "__pycache__" / "m.cpython-39.pyc").parent
+    frozen(out, out.parent)
+    assert run_reap(base) == 0
+    assert (out / "m.cpython-39.pyc").exists()
+    assert stat.S_IMODE(out.parent.stat().st_mode) == 0o500
+    assert "its parent folder is read-only" in (base / "logs" / "cleanup.log").read_text()
+
+
+def test_earlier_failure_under_a_read_only_parent_is_dropped_once(base: Path, frozen: Any) -> None:
+    out = put(base / "root" / "frozen" / "__pycache__" / "m.cpython-39.pyc").parent
+    frozen(out, out.parent)
+    put(base / "logs" / "pending.json", json.dumps([str(out)]))
+    assert run_reap(base) == 0
+    assert run_reap(base) == 0
+    assert (base / "logs" / "cleanup.log").read_text().count("no longer tried") == 1
+
+
+def test_expired_folder_under_a_read_only_parent_is_emptied(base: Path, frozen: Any) -> None:
+    cache = folder(base, "home/.cache")
+    frozen(cache, cache.parent)
+    mark_from(base, cache)
+    registry = base / "conf" / "registry.json"
+    cfg = config(base, registry=str(registry))
+    reap(cfg)
+    assert cache.is_dir() and not any(cache.iterdir())
+    assert json.loads(registry.read_text()) == {}
+    assert stat.S_IMODE(cache.parent.stat().st_mode) == 0o500
+    assert reap(cfg).selected == []
+
+
+def test_worktree_with_read_only_build_output_is_removed(base: Path, repo: Path, frozen: Any) -> None:
+    tree = worktree(repo, "done")
+    out = target(tree)
+    put(out / "debug" / "deep" / "file")
+    frozen(out / "debug" / "deep", out / "debug")
+    reap(repo_config(base, repo))
+    assert not tree.exists()

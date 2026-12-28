@@ -30,6 +30,12 @@ Names are not checked where a package tool chooses them. These are the only layo
 | `node_modules` | Below a `<package>/` or `@scope/<package>/` that has a `package.json` |
 | `__pycache__` | `<module>.*.pyc` whose `<module>.py` is beside the cache |
 
+### Markers that cannot be written, and read-only folders
+
+- A folder that cannot take a marker gets an entry in `registry.json` beside the config (`path` to the same fields). The same rules apply, and a marker inside the folder wins.
+- A selected tree is made writable first: owner bits, folders inside the tree only, links not followed.
+- Under a read-only parent folder, build output is left and reported. An expired artefact folder is emptied and stays.
+
 ### Also
 
 - **Never deleted**: `~/.tobar`; anything below a protected folder name; `only-copy` and `sealed` folders; the config's `never_paths`; anything outside the configured repositories and roots. Links are not followed. Roots must be on the local volume that holds your home folder.
