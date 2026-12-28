@@ -1182,3 +1182,38 @@ def test_making_writable_leaves_a_mounted_volume_alone(
     assert stat.S_IMODE(volume.stat().st_mode) == 0o500
     volume.chmod(0o700)
     assert stat.S_IMODE((volume / "inner").stat().st_mode) == 0o500
+
+
+def test_failed_delete_leaves_a_status_line_until_a_clean_run(base: Path) -> None:
+    tree = base / "root" / "work" / "__pycache__"
+    stuck = put(tree / "m.cpython-39.pyc")
+    status = base / "logs" / "LAST-FAILURE.txt"
+    os.chflags(stuck, stat.UF_IMMUTABLE)
+    try:
+        assert run_reap(base) == 1
+        line = status.read_text()
+        assert "1 deletes failed" in line and str(tree) in line and line.count("\n") == 1
+    finally:
+        os.chflags(stuck, 0)
+    assert run_reap(base) == 0
+    assert not status.exists()
+
+
+def test_run_that_stops_leaves_a_status_line(base: Path) -> None:
+    put(base / "registry.json", "{")
+    with pytest.raises(SystemExit):
+        run_reap(base, registry=str(base / "registry.json"))
+    assert "cannot read the marker registry" in (base / "logs" / "LAST-FAILURE.txt").read_text()
+
+
+def test_dry_run_leaves_the_status_line_alone(base: Path) -> None:
+    status = put(base / "logs" / "LAST-FAILURE.txt", "earlier\n")
+    settings = put(base / "config.json", json.dumps({"artefact_roots": [str(base / "root")]}))
+    args = ["--config", str(settings), "run", "--log-dir", str(base / "logs")]
+    assert cleanup.main(args) == 0
+    assert status.read_text() == "earlier\n"
+    put(base / "registry.json", "{")
+    settings.write_text(json.dumps({"artefact_roots": [], "registry": str(base / "registry.json")}))
+    with pytest.raises(SystemExit):
+        cleanup.main(args)
+    assert status.read_text() == "earlier\n"

@@ -30,6 +30,7 @@ from typing import Any, NamedTuple
 from collections.abc import Callable, Iterator
 
 LABEL = "dev.agent-ops.cleanup"
+FAILURE_FILE = "LAST-FAILURE.txt"
 MARKER = ".artefact.json"
 KEEP_KINDS = ("only-copy", "sealed")
 KINDS = ("rebuildable", *KEEP_KINDS)
@@ -1111,7 +1112,23 @@ def on_alarm(_number: int, _frame: object) -> None:
     raise Deadline()
 
 
+def note_failure(log_dir: Path, message: str) -> None:
+    """Leave one line where a person will see it, until a reaping run ends cleanly."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    when = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+    (log_dir / FAILURE_FILE).write_text(f"{when} {' '.join(message.split())}\n")
+
+
 def command_run(args: argparse.Namespace) -> int:
+    try:
+        return run_once(args)
+    except BaseException as error:
+        if args.reap:
+            note_failure(Path(args.log_dir).expanduser(), f"run stopped: {type(error).__name__}: {error}")
+        raise
+
+
+def run_once(args: argparse.Namespace) -> int:
     if args.reap and args.assume_inventory:
         raise SystemExit("--assume-inventory is for dry runs only")
     config = Config.load(args.config)
@@ -1156,6 +1173,10 @@ def command_run(args: argparse.Namespace) -> int:
             gib(free),
         )
         signal.alarm(0)
+        if args.reap and cleaner.failed:
+            note_failure(folder, f"{len(cleaner.failed)} deletes failed, first: {cleaner.failed[0]}")
+        elif args.reap:
+            (folder / FAILURE_FILE).unlink(missing_ok=True)
     return 1 if cleaner.failed else 0
 
 

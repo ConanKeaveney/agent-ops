@@ -38,6 +38,10 @@ Names are not checked where a package tool chooses them. These are the only layo
 - A selected tree is made writable first: owner bits, folders inside the tree only, links not followed.
 - Under a read-only parent folder, build output is left and reported. An expired artefact folder is emptied and stays.
 
+### Failures
+
+A reaping run that fails or cannot finish writes one line to `LAST-FAILURE.txt` in the log folder. The next clean reaping run removes it.
+
 ### Also
 
 - **Never deleted**: `~/.tobar`; anything below a protected folder name; `only-copy` and `sealed` folders; the config's `never_paths`; anything outside the configured repositories and roots. Links are not followed. Roots must be on the local volume that holds your home folder.
