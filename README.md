@@ -64,6 +64,7 @@ python3 "$BUILD_QUEUE" --run tests --wait 60 -- make test
 | --- | --- |
 | Record agent activity or measure time spent waiting | [Local telemetry and reports](telemetry/README.md) |
 | Give each agent its own Git working directory | Run `python3 queue/claim_lane.py --help` from this clone. Some build warm-up commands are specific to the original Rust project. |
+| Free disk space taken by old worktrees and build output | [Disk cleanup](machine/README.md) |
 | Coordinate access to a local model | See [`queue/model_lock.py`](queue/model_lock.py). |
 | Change defaults or run the self-tests | See the [settings reference](docs/settings.md). |
 
