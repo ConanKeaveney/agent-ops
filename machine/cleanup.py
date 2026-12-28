@@ -39,6 +39,7 @@ CARGO_OUTPUT = ("deps", "build", ".fingerprint", "incremental", "examples")
 CARGO_UNIT = re.compile(r"-[0-9a-z]{13,}($|\.)")
 PACKAGE_LISTS = re.compile(r"^(requirements.*\.(txt|in|lock)|pyproject\.toml|Pipfile(\.lock)?|(uv|poetry|pdm)\.lock)$")
 SIGNATURES = ("CACHEDIR.TAG", ".rustc_info.json", "pyvenv.cfg")
+READ_BY_CLEANUP = (MARKER, ".gitignore", ".gitattributes")
 NOT_LOCAL = "refusing to use {}: it is not on the local home volume"
 GIB = 1024**3
 
@@ -364,6 +365,9 @@ class Cleaner:
                 except OSError:
                     continue
                 newest = max(newest, info.st_mtime)
+                # Folder access times are skipped: listing a folder, as this walk does, sets them.
+                if stat.S_ISREG(info.st_mode) and entry.name not in READ_BY_CLEANUP:
+                    newest = max(newest, info.st_atime)
                 size += info.st_blocks * 512
                 if entry.name == ".git" and not in_build and path != top:
                     blockers.append("git checkout inside")
@@ -384,8 +388,11 @@ class Cleaner:
         size, newest = walk(top, is_build_dir(os.path.basename(top), top))
         return Scan(size, newest, builds, lookalikes, markers, blockers)
 
-    def hazard(self, item: str) -> str | None:
-        """Why this tree may not be deleted: a protected name, a link out of it, or a venv nobody can rebuild."""
+    def hazard(self, item: str, recoverable: set[str] | None = None) -> str | None:
+        """Why this tree may not be deleted: a protected name, a link out of it, or a venv nobody can rebuild.
+
+        `recoverable` holds paths that git can bring back, whose names are therefore no reason to keep the tree.
+        """
         if self.config.protected_name(os.path.basename(item)):
             return "never-list name"
         stack: list[tuple[str, tuple[str, str] | None]] = [(item, layout_of(item))]
@@ -400,13 +407,19 @@ class Cleaner:
                 return "unreadable folder inside"
             for entry in entries:
                 parts = tuple(os.path.relpath(entry.path, layout[1]).split(os.sep)) if layout else ()
-                if self.config.protected_name(entry.name) and not known_layout(parts, entry.path, layout):
+                if (
+                    self.config.protected_name(entry.name)
+                    and entry.path not in (recoverable or ())
+                    and not known_layout(parts, entry.path, layout)
+                ):
                     return f"never-list name inside: {os.path.relpath(entry.path, item)}"
                 if entry.is_symlink():
                     inside = under(os.path.realpath(entry.path), item)
                     if not inside and not interpreter_link(entry.path, layout):
                         return f"link out of the tree: {os.path.relpath(entry.path, item)}"
                 elif entry.is_dir(follow_symlinks=False):
+                    if entry.name == ".git" and layout:
+                        return "git repository inside build output"
                     if os.path.ismount(entry.path):
                         return "mounted volume inside"
                     if entry.name == ".venv" and not has_package_list(entry.path):
@@ -563,7 +576,16 @@ class Cleaner:
                 newest = max(newest, os.stat(os.path.join(gitdir, name)).st_mtime)
         if tree not in self.pending and self.age_days(newest) < self.config.worktree_idle_days:
             return "recently used"
-        return self.hazard(tree) or self.processes.uses(tree)
+        code, listed = git(tree, "ls-files", "-z")
+        if code != 0:
+            return "cannot list tracked files"
+        recoverable = set()
+        for name in filter(None, listed.split("\0")):
+            path = os.path.join(tree, name)
+            while path != tree and path not in recoverable:
+                recoverable.add(path)
+                path = os.path.dirname(path)
+        return self.hazard(tree, recoverable) or self.processes.uses(tree)
 
     def scan_repo(self, repo: str) -> None:
         if not os.path.isdir(repo):
@@ -852,7 +874,9 @@ def report(cleaner: Cleaner, log: logging.Logger, path: Path) -> None:
         log.info("  %9s  %4.0fd  %s", gib(size), cleaner.age_days(newest), folder)
     safety: dict[str, list[int]] = collections.defaultdict(list)
     for _, size, why in cleaner.kept:
-        if why.startswith(("never-list name", "link out", "environment without", "named like build")):
+        if why.startswith(
+            ("never-list name", "link out", "environment without", "named like build", "git repository inside")
+        ):
             safety[why.split(":")[0]].append(size)
     for why, sizes in sorted(safety.items()):
         log.info("left for safety: %s: %d, %s", why, len(sizes), gib(sum(sizes)))

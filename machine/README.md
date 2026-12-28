@@ -6,7 +6,7 @@
 
 - **Worktrees** under `<repo>/.claude/worktrees`: removed with `git worktree remove`, never `--force`, and the branch stays. All must hold: clean (ignored files only if they are build output), `HEAD` is on the remote, no commit is kept only by the worktree's own history or refs, not locked, no process uses it, idle 3 days.
 - **Lanes** (`lane-N`): never removed. Their build output goes only with no claim and no live build lease.
-- **Build output** in worktrees, lanes and artefact roots: deleted when untracked, unused and idle 2 days. A folder counts only with its tool's signature, else it is left and reported: `target`, `target-*` hold `CACHEDIR.TAG` or `.rustc_info.json`; `.venv` holds `pyvenv.cfg`; `node_modules` sits beside a `package.json`; `__pycache__` holds only `.pyc` files.
+- **Build output** in worktrees, lanes and artefact roots: deleted when untracked, unused and idle 2 days (the newest of each file's change and access time). A folder counts only with its tool's signature, else it is left and reported: `target`, `target-*` hold `CACHEDIR.TAG` or `.rustc_info.json`; `.venv` holds `pyvenv.cfg`; `node_modules` sits beside a `package.json`; `__pycache__` holds only `.pyc` files.
 - **Artefact folders**: a folder is deleted whole only with a `.artefact.json` marker that says `rebuildable`, an `expires` date that has arrived, an inactive owner session and no process using it. It is kept if it holds a git checkout or a marked folder that is not itself expired and rebuildable.
 - **No marker** means never deleted. The report lists it as unrecorded.
 
@@ -17,7 +17,9 @@ The whole tree is walked, and it is kept if it holds:
 - a **protected name**, file or folder: starting `v2-` or `v3-`, or containing `private`, `keys`, `truth`, `sealed`, `holdout`, `grading`, `off-limits` or a configured word;
 - a **link that points out of the tree**. The one exception is a virtualenv's own `bin/python*` link to an interpreter;
 - a `.venv` with no package list beside it (`requirements*`, `pyproject.toml`, `Pipfile`, `uv.lock`, `poetry.lock`, `pdm.lock`): "environment without a recipe";
-- a mounted volume.
+- a mounted volume, or a `.git` folder inside build output.
+
+In a worktree, a file that git tracks, unchanged and with `HEAD` on the remote, may have a protected name: git can bring it back. An untracked, ignored or changed one still keeps the worktree, and so does a protected name on the worktree's own path.
 
 Names are not checked where a package tool chooses them. These are the only layouts:
 

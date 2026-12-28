@@ -588,20 +588,72 @@ def test_build_folder_with_a_protected_name_is_kept(base: Path) -> None:
     assert out.exists()
 
 
-@pytest.mark.parametrize("kind", ["expired", "worktree"])
-def test_protected_file_keeps_the_whole_tree(base: Path, repo: Path, kind: str) -> None:
-    if kind == "expired":
-        tree = folder(base, "old", "rebuildable")
-        put(tree / "deep" / "answer-keys.json")
-        reap(config(base))
-    else:
-        tree = worktree(repo, "done")
-        put(tree / "deep" / "answer-keys.json")
-        git(tree, "add", "-A")
-        git(tree, "commit", "-qm", "keys")
-        git(tree, "push", "-q", "origin", "done")
-        reap(repo_config(base, repo))
+def test_protected_file_keeps_an_expired_folder(base: Path) -> None:
+    tree = folder(base, "old", "rebuildable")
+    put(tree / "deep" / "answer-keys.json")
+    reap(config(base))
     assert (tree / "deep" / "answer-keys.json").exists()
+
+
+def tracked(tree: Path, name: str, push: bool = True) -> Path:
+    path = put(tree / name)
+    git(tree, "add", "-A")
+    git(tree, "commit", "-qm", "add")
+    if push:
+        git(tree, "push", "-q", "origin", "done")
+    return path
+
+
+@pytest.mark.parametrize("name", ["deep/answer-keys.json", "holdout/results.md"])
+def test_committed_and_pushed_protected_names_do_not_keep_a_worktree(base: Path, repo: Path, name: str) -> None:
+    tree = worktree(repo, "done")
+    tracked(tree, name)
+    reap(repo_config(base, repo))
+    assert not tree.exists()
+
+
+@pytest.mark.parametrize("state", ["untracked", "ignored", "ignored-in-build", "modified", "unpushed"])
+def test_protected_names_git_cannot_bring_back_keep_a_worktree(base: Path, repo: Path, state: str) -> None:
+    tree = worktree(repo, "done")
+    if state == "untracked":
+        kept = put(tree / "answer-keys.json")
+    elif state == "ignored":
+        kept = put(tree / "keys.local")
+    elif state == "ignored-in-build":
+        target(tree)
+        kept = put(tree / "target" / "answer-keys.json")
+    elif state == "modified":
+        kept = tracked(tree, "answer-keys.json")
+        kept.write_text("changed")
+    else:
+        kept = tracked(tree, "answer-keys.json", push=False)
+    reap(repo_config(base, repo))
+    assert kept.exists()
+
+
+def test_recently_read_build_output_survives(base: Path) -> None:
+    out = node_modules(base, "work")
+    old = time.time() - 30 * 86400
+    for path in [out / "data.bin", out]:
+        os.utime(path, (old, old))
+    os.utime(out / "data.bin", (time.time(), old))
+    reap(config(base, build_idle_days=2))
+    assert out.exists()
+    os.utime(out / "data.bin", (old, old))
+    os.utime(out, (old, old))
+    reap(config(base, build_idle_days=2))
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("name", ["target", "node_modules"])
+def test_build_output_holding_a_git_folder_survives(base: Path, name: str) -> None:
+    work = folder(base, "work")
+    put(work / "package.json", "{}")
+    if name == "target":
+        cargo(work)
+    put(work / name / "dep" / ".git" / "HEAD")
+    reap(config(base))
+    assert (work / name / "dep" / ".git" / "HEAD").exists()
 
 
 @pytest.mark.parametrize(
