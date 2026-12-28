@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 import logging
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -766,14 +769,14 @@ def test_failed_delete_is_reported_and_retried(base: Path, item: str) -> None:
         tree = folder(base, "old", "rebuildable")
     else:
         tree = cargo(folder(base, "work"))
-    stuck = put(tree / "stuck" / "file").parent
-    stuck.chmod(0o500)
+    stuck = put(tree / "stuck" / "file")
+    os.chflags(stuck, stat.UF_IMMUTABLE)
     try:
         assert run_reap(base) == 1
         assert "FAILED to delete" in (base / "logs" / "cleanup.log").read_text()
         assert json.loads((base / "logs" / "pending.json").read_text()) == [str(tree)]
     finally:
-        stuck.chmod(0o700)
+        os.chflags(stuck, 0)
     assert run_reap(base, build_idle_days=2) == 0
     assert not tree.exists()
     assert json.loads((base / "logs" / "pending.json").read_text()) == []
@@ -863,3 +866,319 @@ def test_marked_folder_below_a_protected_name_survives(base: Path) -> None:
     path = folder(base, "v2-run/inner", "rebuildable")
     reap(config(base))
     assert (path / "data.bin").exists()
+
+
+@pytest.fixture
+def frozen() -> Any:
+    """Make folders read-only for one test, and writable again so the temporary folder can be removed."""
+    made: list[Path] = []
+
+    def freeze(*folders: Path) -> None:
+        for path in folders:
+            path.chmod(0o500)
+            made.append(path)
+
+    yield freeze
+    for path in made:
+        if path.exists():
+            path.chmod(0o700)
+
+
+def settings_file(base: Path) -> Path:
+    return put(base / "conf" / "cleanup.json", json.dumps({"artefact_roots": [str(base / "root")]}))
+
+
+def mark_from(base: Path, *folders: Path) -> None:
+    rows = "".join(f"A\t1\t{f}\n" for f in folders)
+    inventory = put(base / "list.tsv", "class\tsize\tpath\n" + rows)
+    cleanup.main(["--config", str(settings_file(base)), "mark-from-inventory", str(inventory), "--apply"])
+
+
+def registry_config(base: Path, entries: dict[Path, tuple[str, str]], **extra: Any) -> cleanup.Config:
+    body = {
+        str(path): {"kind": kind, "expires": expires or None, "folder": identity(path)}
+        for path, (kind, expires) in entries.items()
+    }
+    registry = put(base / "registry.json", json.dumps(body))
+    return config(base, registry=str(registry), **extra)
+
+
+def test_marking_goes_on_past_a_folder_it_cannot_write(
+    base: Path, frozen: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    stuck, fine = folder(base, "a-stuck"), folder(base, "b-fine")
+    frozen(stuck)
+    mark_from(base, stuck, fine, base / "root" / "gone")
+    out = capsys.readouterr().out
+    assert "written 1, registered centrally 1, skipped 1" in out and "1\tmissing" in out
+    assert cleanup.read_marker(str(fine)) and not (stuck / cleanup.MARKER).exists()
+    assert list(json.loads((base / "conf" / "registry.json").read_text())) == [str(stuck)]
+    mark_from(base, stuck)
+    assert "already marked" in capsys.readouterr().out
+
+
+def test_registered_folder_is_deleted_and_forgotten(base: Path) -> None:
+    old = folder(base, "old")
+    reap(registry_config(base, {old: ("rebuildable", YESTERDAY)}))
+    assert not old.exists()
+    assert json.loads((base / "registry.json").read_text()) == {}
+
+
+@pytest.mark.parametrize(
+    "name,kind,expires",
+    [
+        ("v2-run", "rebuildable", YESTERDAY),
+        ("only", "only-copy", ""),
+        ("later", "rebuildable", TOMORROW),
+        ("never", "rebuildable", YESTERDAY),
+    ],
+)
+def test_registry_follows_the_marker_rules(base: Path, name: str, kind: str, expires: str) -> None:
+    path = folder(base, name)
+    never = [str(path)] if name == "never" else []
+    reap(registry_config(base, {path: (kind, expires)}, never_paths=never))
+    assert (path / "data.bin").exists()
+
+
+def test_keep_mark_wins_over_a_rebuildable_one_from_either_place(base: Path) -> None:
+    inside = folder(base, "inside", "only-copy")
+    central = folder(base, "central", "rebuildable")
+    reap(registry_config(base, {inside: ("rebuildable", YESTERDAY), central: ("only-copy", "")}))
+    assert inside.exists() and central.exists()
+
+
+def test_marker_in_the_folder_wins_over_the_registry(base: Path) -> None:
+    goes = folder(base, "goes", "rebuildable")
+    reap(registry_config(base, {goes: ("rebuildable", TOMORROW)}))
+    assert not goes.exists()
+
+
+def test_broken_registry_stops_the_run(base: Path) -> None:
+    put(base / "registry.json", "{")
+    with pytest.raises(SystemExit):
+        cleanup.Cleaner(config(base, registry=str(base / "registry.json")))
+
+
+def test_read_only_tree_is_deleted(base: Path, frozen: Any) -> None:
+    old = folder(base, "old", "rebuildable")
+    put(old / "a" / "b" / "file")
+    frozen(old / "a" / "b", old / "a", old)
+    reap(config(base))
+    assert not old.exists()
+
+
+def test_making_a_tree_writable_stays_inside_it(base: Path, frozen: Any) -> None:
+    outside, tree = base / "outside", base / "tree"
+    outside.mkdir()
+    (tree / "inner").mkdir(parents=True)
+    (tree / "link").symlink_to(outside)
+    frozen(outside, tree / "inner")
+    cleanup.make_writable(str(tree))
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o500
+    assert stat.S_IMODE((tree / "inner").stat().st_mode) == 0o700
+
+
+def test_build_output_under_a_read_only_parent_is_left(base: Path, frozen: Any) -> None:
+    out = put(base / "root" / "work" / "frozen" / "__pycache__" / "m.cpython-39.pyc").parent
+    frozen(out, out.parent)
+    assert run_reap(base) == 0
+    assert (out / "m.cpython-39.pyc").exists()
+    assert stat.S_IMODE(out.parent.stat().st_mode) == 0o500
+    assert "its parent folder is read-only" in (base / "logs" / "cleanup.log").read_text()
+
+
+def test_earlier_failure_under_a_read_only_parent_is_dropped_once(base: Path, frozen: Any) -> None:
+    out = put(base / "root" / "frozen" / "__pycache__" / "m.cpython-39.pyc").parent
+    frozen(out, out.parent)
+    put(base / "logs" / "pending.json", json.dumps([str(out)]))
+    assert run_reap(base) == 0
+    assert run_reap(base) == 0
+    assert (base / "logs" / "cleanup.log").read_text().count("no longer tried") == 1
+
+
+def test_expired_folder_under_a_read_only_parent_is_emptied(base: Path, frozen: Any) -> None:
+    cache = folder(base, "home/.cache")
+    frozen(cache, cache.parent)
+    mark_from(base, cache)
+    registry = base / "conf" / "registry.json"
+    cfg = config(base, registry=str(registry))
+    reap(cfg)
+    assert cache.is_dir() and not any(cache.iterdir())
+    assert json.loads(registry.read_text()) == {}
+    assert stat.S_IMODE(cache.parent.stat().st_mode) == 0o500
+    assert reap(cfg).selected == []
+
+
+def test_worktree_with_read_only_build_output_is_removed(base: Path, repo: Path, frozen: Any) -> None:
+    tree = worktree(repo, "done")
+    out = target(tree)
+    put(out / "debug" / "deep" / "file")
+    frozen(out / "debug" / "deep", out / "debug")
+    reap(repo_config(base, repo))
+    assert not tree.exists()
+
+
+def identity(path: Path) -> list[float]:
+    found = os.lstat(path)
+    return [found.st_ino, found.st_birthtime]
+
+
+def mark_cli(base: Path, path: Path | str, kind: str) -> None:
+    extra = ["--expires", YESTERDAY] if kind == "rebuildable" else []
+    cleanup.main(["--config", str(settings_file(base)), "mark", str(path), "--kind", kind, *extra])
+
+
+def cli_config(base: Path) -> cleanup.Config:
+    return config(base, registry=str(base / "conf" / "registry.json"))
+
+
+def registered(base: Path) -> dict[str, Any]:
+    return json.loads((base / "conf" / "registry.json").read_text())
+
+
+def test_entry_does_not_pass_to_a_recreated_folder(base: Path, frozen: Any) -> None:
+    old = folder(base, "old")
+    frozen(old)
+    mark_cli(base, old, "rebuildable")
+    old.chmod(0o700)
+    shutil.rmtree(old)
+    new = folder(base, "old")
+    cleaner = cleanup.Cleaner(cli_config(base))
+    cleaner.survey()
+    assert cleaner.selected == [] and registered(base)
+    cleaner.reap(LOG)
+    assert (new / "data.bin").exists() and registered(base) == {}
+
+
+def test_entry_of_a_folder_removed_by_hand_is_dropped(base: Path, frozen: Any) -> None:
+    old = folder(base, "old")
+    frozen(old)
+    mark_cli(base, old, "rebuildable")
+    old.chmod(0o700)
+    shutil.rmtree(old)
+    reap(cli_config(base))
+    assert registered(base) == {}
+
+
+def test_entry_without_a_folder_identity_keeps_the_folder(base: Path) -> None:
+    old = folder(base, "old")
+    put(base / "registry.json", json.dumps({str(old): {"kind": "rebuildable", "expires": YESTERDAY}}))
+    assert reap(config(base, registry=str(base / "registry.json"))).selected == []
+    assert old.exists()
+
+
+@pytest.mark.parametrize("kind", ["only-copy", "sealed"])
+def test_a_dry_run_never_lists_a_kept_folder_or_its_contents(base: Path, kind: str) -> None:
+    mark(folder(base, "outer"), "rebuildable")
+    mark(folder(base, "outer/kept"), kind)
+    put(base / "root" / "outer" / "kept" / "__pycache__" / "m.cpython-39.pyc")
+    mark(folder(base, "alone"), kind)
+    cleaner = cleanup.Cleaner(config(base))
+    cleaner.survey()
+    assert cleaner.selected == []
+
+
+@pytest.mark.parametrize("kind", ["Only-Copy", "SEALED"])
+def test_keep_mark_in_any_letter_case_wins(base: Path, kind: str) -> None:
+    kept = folder(base, "outer/kept")
+    mark(base / "root" / "outer", "rebuildable")
+    mark(kept, kind, "")
+    cleaner = reap(config(base))
+    assert kept.exists()
+    assert any(why == f"holds a {kind.lower()} folder" for _, _, why in cleaner.kept)
+
+
+def test_keep_mark_typed_in_another_letter_case_still_binds(base: Path, frozen: Any) -> None:
+    kept = folder(base, "outer/Kept")
+    mark(base / "root" / "outer", "rebuildable")
+    frozen(kept)
+    mark_cli(base, base / "root" / "outer" / "kEPT", "only-copy")
+    reap(cli_config(base))
+    assert (kept / "data.bin").exists()
+
+
+def test_keep_mark_follows_a_renamed_folder(base: Path, frozen: Any) -> None:
+    kept = folder(base, "outer/kept")
+    frozen(kept)
+    mark_cli(base, kept, "sealed")
+    kept.rename(kept.with_name("moved"))
+    mark(base / "root" / "outer", "rebuildable")
+    reap(cli_config(base))
+    assert (kept.with_name("moved") / "data.bin").exists()
+
+
+def test_keep_mark_wins_over_a_read_only_marker_file(base: Path, frozen: Any) -> None:
+    kept = folder(base, "kept", "rebuildable")
+    (kept / cleanup.MARKER).chmod(0o400)
+    frozen(kept)
+    mark_cli(base, kept, "sealed")
+    reap(cli_config(base))
+    assert (kept / "data.bin").exists()
+
+
+@pytest.mark.parametrize("text", ["{", '{"kind": "keep"}', "[]", None])
+def test_marker_that_cannot_be_understood_beats_the_registry(base: Path, text: str | None) -> None:
+    kept = folder(base, "kept")
+    if text is None:
+        (kept / cleanup.MARKER).symlink_to(kept / "nowhere")
+    else:
+        put(kept / cleanup.MARKER, text)
+    reap(registry_config(base, {kept: ("rebuildable", YESTERDAY)}))
+    assert (kept / "data.bin").exists()
+
+
+@pytest.mark.parametrize("where", ["registry", "folder", "parent", "parent-registry"])
+@pytest.mark.parametrize("when", ["after-survey", "during-recheck"])
+def test_keep_mark_that_appears_mid_run(base: Path, monkeypatch: pytest.MonkeyPatch, where: str, when: str) -> None:
+    kept = folder(base, "outer/kept", "rebuildable")
+    cleaner = cleanup.Cleaner(cli_config(base))
+    cleaner.survey()
+    assert [i.path for i in cleaner.selected] == [str(kept)]
+
+    def appear() -> None:
+        target_folder = kept.parent if where.startswith("parent") else kept
+        if where.endswith("registry"):
+            entry = {"kind": "sealed", "expires": None, "folder": identity(target_folder)}
+            put(base / "conf" / "registry.json", json.dumps({str(target_folder): entry}))
+        else:
+            mark(target_folder, "sealed", "")
+
+    if when == "after-survey":
+        appear()
+    else:
+
+        def uses(self: Any, path: str) -> None:
+            appear()
+
+        monkeypatch.setattr(cleanup.Processes, "uses", uses)
+    cleaner.reap(LOG)
+    assert (kept / "data.bin").exists()
+
+
+def test_registry_writes_wait_for_the_lock(base: Path) -> None:
+    kept = folder(base, "kept")
+    cfg = cli_config(base)
+    (base / "conf").mkdir()
+    with open(base / "conf" / "registry.json.lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        writer = threading.Thread(
+            target=cleanup.add_to_registry, args=(cfg.registry, str(kept), cleanup.Marker("sealed", None, None, None))
+        )
+        writer.start()
+        writer.join(0.5)
+        assert writer.is_alive()
+    writer.join(5)
+    assert list(registered(base)) == [str(kept)]
+
+
+def test_making_writable_leaves_a_mounted_volume_alone(
+    base: Path, frozen: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volume = base / "tree" / "mnt"
+    (volume / "inner").mkdir(parents=True)
+    frozen(volume / "inner", volume)
+    monkeypatch.setattr(cleanup.os.path, "ismount", lambda p: str(p) == str(volume))
+    cleanup.make_writable(str(base / "tree"))
+    assert stat.S_IMODE(volume.stat().st_mode) == 0o500
+    volume.chmod(0o700)
+    assert stat.S_IMODE((volume / "inner").stat().st_mode) == 0o500

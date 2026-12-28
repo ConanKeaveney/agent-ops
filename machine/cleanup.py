@@ -27,11 +27,12 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, NamedTuple
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 LABEL = "dev.agent-ops.cleanup"
 MARKER = ".artefact.json"
-KINDS = ("rebuildable", "only-copy", "sealed")
+KEEP_KINDS = ("only-copy", "sealed")
+KINDS = ("rebuildable", *KEEP_KINDS)
 PROTECTED_PREFIXES = ("v2-", "v3-")
 PROTECTED_WORDS = ("private", "keys", "truth", "sealed", "holdout", "grading", "off-limits")
 LANE = re.compile(r"^lane-\d+$")
@@ -41,6 +42,7 @@ PACKAGE_LISTS = re.compile(r"^(requirements.*\.(txt|in|lock)|pyproject\.toml|Pip
 SIGNATURES = ("CACHEDIR.TAG", ".rustc_info.json", "pyvenv.cfg")
 READ_BY_CLEANUP = (MARKER, ".gitignore", ".gitattributes")
 NOT_LOCAL = "refusing to use {}: it is not on the local home volume"
+READ_ONLY_PARENT = "its parent folder is read-only"
 GIB = 1024**3
 
 
@@ -75,6 +77,7 @@ class Config:
         self.deadline_s = float(data.get("deadline_s", 1800))
         self.lease_dir = real(data.get("lease_dir", "~/.tobar/build-leases"))
         self.session_db = real(data.get("session_db", "~/.local/share/opencode/opencode.db"))
+        self.registry = Path(data["registry"]).expanduser() if data.get("registry") else None
         for root in self.repos + self.roots:
             if under(real(home()), root) or any(under(root, n) for n in self.never_paths):
                 raise SystemExit(f"refusing to use {root} as a root")
@@ -84,7 +87,9 @@ class Config:
     @classmethod
     def load(cls, path: str) -> Config:
         try:
-            return cls(json.loads(Path(path).read_text()))
+            data = json.loads(Path(path).read_text())
+            data.setdefault("registry", str(Path(path).with_name("registry.json")))
+            return cls(data)
         except FileNotFoundError:
             raise SystemExit(f"no config at {path}; see machine/README.md") from None
 
@@ -120,13 +125,21 @@ def read_marker(folder: str) -> Marker | None:
     try:
         text = Path(folder, MARKER).read_text()
     except FileNotFoundError:
-        return None
+        return INVALID if os.path.islink(os.path.join(folder, MARKER)) else None
     except (OSError, UnicodeDecodeError):
         return INVALID
     try:
-        data = json.loads(text)
+        return parse_marker(json.loads(text))
+    except ValueError:
+        return INVALID
+
+
+def parse_marker(data: Any) -> Marker:
+    try:
         kind = data["kind"]
         expires = data.get("expires")
+        if isinstance(kind, str) and kind.lower() in KEEP_KINDS:
+            kind = kind.lower()
         if kind not in KINDS:
             return INVALID
         date = datetime.date.fromisoformat(expires) if expires else None
@@ -135,14 +148,109 @@ def read_marker(folder: str) -> Marker | None:
         return INVALID
 
 
-def write_marker(folder: str, marker: Marker) -> None:
-    body = {
+def marker_body(marker: Marker) -> dict[str, str | None]:
+    return {
         "owner_session": marker.owner,
         "issue": marker.issue,
         "kind": marker.kind,
         "expires": marker.expires.isoformat() if marker.expires else None,
     }
-    Path(folder, MARKER).write_text(json.dumps(body, indent=1) + "\n")
+
+
+def write_marker(folder: str, marker: Marker) -> None:
+    Path(folder, MARKER).write_text(json.dumps(marker_body(marker), indent=1) + "\n")
+
+
+class Entry(NamedTuple):
+    marker: Marker
+    folder: tuple[int, float] | None
+
+
+def identity(path: str) -> tuple[int, float] | None:
+    """Inode and creation time. The device number is left out: it can change when the machine restarts."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return None
+    return found.st_ino, found.st_birthtime
+
+
+def read_registry(path: Path | None) -> dict[str, Entry]:
+    """Markers for folders that cannot hold one. An unreadable file stops the run: it may say what to keep."""
+    if path is None:
+        return {}
+    try:
+        entries = {}
+        for folder, body in json.loads(path.read_text()).items():
+            found = body.get("folder") if isinstance(body, dict) else None
+            pair = (found[0], found[1]) if isinstance(found, list) and len(found) == 2 else None
+            entries[folder] = Entry(parse_marker(body), pair)
+        return entries
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, AttributeError, TypeError) as error:
+        raise SystemExit(f"cannot read the marker registry {path}: {error}") from None
+
+
+def by_folder(entries: dict[str, Entry]) -> dict[object, Marker]:
+    """Entries by the folder they were made for. A keep mark with no folder identity holds by path."""
+    found: dict[object, Marker] = {}
+    for path, (marker, folder) in entries.items():
+        key: object = folder or (None if marker.kind == "rebuildable" else path.lower())
+        if key and (key not in found or found[key].kind == "rebuildable"):
+            found[key] = marker
+    return found
+
+
+def registry_marker(index: dict[object, Marker], folder: str) -> Marker | None:
+    if not index:
+        return None
+    return index.get(folder.lower()) or index.get(identity(folder))
+
+
+@contextlib.contextmanager
+def registry_entries(path: Path) -> Iterator[dict[str, Entry]]:
+    """Change the registry under a lock, so that a mark made during a run is not lost."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        entries = read_registry(path)
+        before = dict(entries)
+        yield entries
+        if entries == before:
+            return
+        body = {
+            folder: {**marker_body(e.marker), "folder": e.folder and list(e.folder)}
+            for folder, e in sorted(entries.items())
+        }
+        draft = path.with_name(path.name + ".tmp")
+        draft.write_text(json.dumps(body, indent=1) + "\n")
+        os.replace(draft, path)
+
+
+def add_to_registry(path: Path, folder: str, marker: Marker) -> None:
+    with registry_entries(path) as entries:
+        entries[folder] = Entry(marker, identity(folder))
+
+
+def drop_rebuildable(path: Path | None, gone: Callable[[str, Entry], bool]) -> None:
+    """Forget rebuildable entries. Keep marks stay: their folder may only have been renamed."""
+    if path is None or not path.exists():
+        return
+    with registry_entries(path) as entries:
+        for folder in [f for f, e in entries.items() if e.marker.kind == "rebuildable" and gone(f, e)]:
+            del entries[folder]
+
+
+def stale(folder: str, entry: Entry) -> bool:
+    """True when the folder the entry was made for is no longer at this path."""
+    try:
+        os.lstat(folder)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return identity(folder) != entry.folder
 
 
 def run_text(args: list[str], timeout: float = 60) -> tuple[int, str]:
@@ -289,8 +397,32 @@ def on_local_home_volume(path: str) -> bool:
     return bool(holding) and max(holding, key=lambda m: len(m[0]))[1]
 
 
+def make_writable(top: str) -> None:
+    """Give the owner write access to every folder of a tree. Links are never followed."""
+    stack = [top]
+    while stack:
+        folder = stack.pop()
+        try:
+            mode = os.lstat(folder).st_mode
+            if not stat.S_ISDIR(mode) or os.path.ismount(folder):
+                continue
+            if mode & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(folder, stat.S_IMODE(mode) | stat.S_IRWXU)
+            stack.extend(e.path for e in os.scandir(folder) if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue  # the delete itself reports what stays
+
+
+def parent_writable(path: str) -> bool:
+    return os.access(os.path.dirname(path), os.W_OK)
+
+
 def remove_tree(top: str) -> None:
-    """Delete a tree, its marker and tool signatures last, so that a failed delete is judged the same way again."""
+    """Delete a tree, its marker and tool signatures last, so that a failed delete is judged the same way again.
+
+    Under a read-only parent the empty top folder stays, because removing it means changing the parent.
+    """
+    make_writable(top)
     errors: list[str] = []
 
     def note(_function: object, path: str, info: tuple[Any, ...]) -> None:
@@ -311,7 +443,8 @@ def remove_tree(top: str) -> None:
         raise OSError(f"{len(errors)} entries not deleted, first: {errors[0]}")
     for path in last:
         os.unlink(path)
-    os.rmdir(top)
+    if parent_writable(top):
+        os.rmdir(top)
 
 
 class Cleaner:
@@ -324,6 +457,7 @@ class Cleaner:
         self.failed: list[str] = []
         self.reaping = False
         self.assumed = assumed or {}
+        self.load_registry()
         self.processes = Processes()
         self.today = datetime.date.today()
         self.now = time.time()
@@ -337,8 +471,34 @@ class Cleaner:
         if time.monotonic() > self.ends:
             raise Deadline()
 
+    def load_registry(self) -> None:
+        self.registry = by_folder(read_registry(self.config.registry))
+
     def marker(self, folder: str) -> Marker | None:
-        return read_marker(folder) or self.assumed.get(folder)
+        """The folder's own marker, else its registry entry. A keep mark in either one wins."""
+        found = [m for m in (read_marker(folder), registry_marker(self.registry, folder)) if m]
+        if not found:
+            return self.assumed.get(folder)
+        return next((m for m in found if m.kind != "rebuildable"), found[0])
+
+    def keep_mark(self, item: Item) -> str | None:
+        """Read every mark on, above and inside the item again."""
+        self.load_registry()
+
+        def fail(error: OSError) -> None:
+            raise error
+
+        folders = [folder for folder, _, _ in os.walk(item.path, onerror=fail)]
+        above = os.path.dirname(item.path)
+        while under(above, item.root):
+            folders.append(above)
+            above = os.path.dirname(above)
+        for folder in folders:
+            self.tick()
+            marker = self.marker(folder)
+            if marker and marker.kind != "rebuildable":
+                return f"marked {marker.kind}: {folder}"
+        return None
 
     def scan(self, top: str, root: str) -> Scan:
         """One walk of a tree: size, age, build directories, markers and what forbids deleting it whole."""
@@ -449,6 +609,8 @@ class Cleaner:
         marker = self.marker(path)
         if marker and marker.kind != "rebuildable":
             return f"marked {marker.kind}"
+        if not parent_writable(path):
+            return READ_ONLY_PARENT
         if path not in self.pending and self.age_days(newest) < self.config.build_idle_days:
             return "recently changed"
         if git_tree:
@@ -729,6 +891,7 @@ class Cleaner:
 
     def still_safe(self, item: Item) -> str | None:
         """Judge the item again, just before deleting it."""
+        self.load_registry()
         self.processes.refresh()
         if os.path.islink(item.path) or real(item.path) != item.path:
             return "path changed"
@@ -758,6 +921,7 @@ class Cleaner:
         self.remember(item.path, True)
         try:
             if item.rule == "worktree":
+                make_writable(item.path)
                 code, _ = git(item.root, "worktree", "remove", item.path, timeout=600)
                 if code != 0:
                     if not os.path.lexists(item.path):
@@ -768,10 +932,12 @@ class Cleaner:
         except OSError as error:
             return str(error)
         self.remember(item.path, False)
+        drop_rebuildable(self.config.registry, lambda folder, _: under(folder, item.path))
         return None
 
     def reap(self, log: logging.Logger) -> tuple[int, int]:
         count = total = 0
+        drop_rebuildable(self.config.registry, stale)
         for path in sorted(self.pending):
             if not os.path.lexists(path):
                 self.remember(path, False)
@@ -785,7 +951,7 @@ class Cleaner:
                     log.info("byte cap reached: stopping")
                     break
                 with lane_lock(item.lane):
-                    why = self.still_safe(item)
+                    why = self.still_safe(item) or self.keep_mark(item)
                     if why:
                         log.info("skip (%s): %s", why, item.path)
                         continue
@@ -804,6 +970,10 @@ class Cleaner:
             log.info("deleted %s %s %s", item.rule, gib(item.size), item.path)
         for path in sorted(self.pending - set(self.failed)):
             why = next((w for p, _, w in self.kept if p == path), "not selected this time")
+            if why == READ_ONLY_PARENT:
+                self.remember(path, False)
+                log.info("no longer tried (%s): %s", why, path)
+                continue
             self.failed.append(path)
             log.error("FAILED earlier and still there (%s): %s", why, path)
         return count, total
@@ -875,7 +1045,14 @@ def report(cleaner: Cleaner, log: logging.Logger, path: Path) -> None:
     safety: dict[str, list[int]] = collections.defaultdict(list)
     for _, size, why in cleaner.kept:
         if why.startswith(
-            ("never-list name", "link out", "environment without", "named like build", "git repository inside")
+            (
+                "never-list name",
+                "link out",
+                "environment without",
+                "named like build",
+                "git repository inside",
+                READ_ONLY_PARENT,
+            )
         ):
             safety[why.split(":")[0]].append(size)
     for why, sizes in sorted(safety.items()):
@@ -912,8 +1089,10 @@ def read_inventory(path: str, config: Config) -> tuple[dict[str, Marker], list[t
         root = next((r for r in config.roots if under(folder, r) and folder != r), None)
         if root is None:
             skipped.append((folder, "not under an artefact root"))
+        elif not os.path.lexists(folder):
+            skipped.append((folder, "missing"))
         elif not os.path.isdir(folder):
-            skipped.append((folder, "not a folder"))
+            skipped.append((folder, "a file, not a folder"))
         elif config.never(folder, root) == "never-list path" or any(
             config.protected_name(p) for p in os.path.relpath(folder, root).split(os.sep)
         ):
@@ -980,6 +1159,18 @@ def command_run(args: argparse.Namespace) -> int:
     return 1 if cleaner.failed else 0
 
 
+def record_marker(config: Config, folder: str, marker: Marker) -> str:
+    """Write the marker in the folder, or in the central registry when the folder cannot take it."""
+    try:
+        write_marker(folder, marker)
+        return "written"
+    except OSError:
+        if not config.registry:
+            raise
+    add_to_registry(config.registry, folder, marker)
+    return "registered"
+
+
 def command_mark(args: argparse.Namespace) -> int:
     config = Config.load(args.config)
     folder = real(args.folder)
@@ -989,24 +1180,36 @@ def command_mark(args: argparse.Namespace) -> int:
     if args.kind == "rebuildable" and not args.expires:
         raise SystemExit("a rebuildable folder needs --expires YYYY-MM-DD")
     expires = datetime.date.fromisoformat(args.expires) if args.expires else None
-    write_marker(folder, Marker(args.kind, expires, args.owner, args.issue))
+    print(record_marker(config, folder, Marker(args.kind, expires, args.owner, args.issue)))
     return 0
 
 
 def command_mark_inventory(args: argparse.Namespace) -> int:
-    markers, skipped = read_inventory(args.inventory, Config.load(args.config))
-    written = 0
+    config = Config.load(args.config)
+    markers, skipped = read_inventory(args.inventory, config)
+    registry = by_folder(read_registry(config.registry))
+    done = collections.Counter()
     for folder, marker in sorted(markers.items()):
-        if os.path.exists(os.path.join(folder, MARKER)):
+        if os.path.exists(os.path.join(folder, MARKER)) or registry_marker(registry, folder):
             skipped.append((folder, "already marked"))
             continue
-        print(f"{marker.kind}\t{marker.expires or '-'}\t{folder}")
+        where = "would mark"
         if args.apply:
-            write_marker(folder, marker)
-        written += 1
+            try:
+                where = record_marker(config, folder, marker)
+            except OSError as error:
+                skipped.append((folder, f"cannot record: {error.strerror}"))
+                continue
+        done[where] += 1
+        print(f"{where}\t{marker.kind}\t{marker.expires or '-'}\t{folder}")
     for folder, why in skipped:
         print(f"skipped ({why})\t{folder}")
-    print(f"{'wrote' if args.apply else 'would write'} {written} markers, skipped {len(skipped)}")
+    if args.apply:
+        print(f"written {done['written']}, registered centrally {done['registered']}, skipped {len(skipped)}")
+    else:
+        print(f"would mark {done['would mark']}, skipped {len(skipped)}")
+    for why, count in sorted(collections.Counter(why for _, why in skipped).items()):
+        print(f"  {count}\t{why}")
     return 0
 
 
