@@ -1217,3 +1217,57 @@ def test_dry_run_leaves_the_status_line_alone(base: Path) -> None:
     with pytest.raises(SystemExit):
         cleanup.main(args)
     assert status.read_text() == "earlier\n"
+
+
+def two_expired(base: Path) -> Path:
+    folder(base, "one", "rebuildable")
+    folder(base, "two", "rebuildable")
+    return put(base / "logs" / "LAST-FAILURE.txt", "earlier\n")
+
+
+def test_run_stopped_by_the_byte_cap_keeps_the_earlier_note(base: Path) -> None:
+    status = two_expired(base)
+    assert run_reap(base, max_gb=20000 / cleanup.GIB) == 0
+    assert len(list((base / "root").iterdir())) == 1
+    assert status.read_text() == "earlier\n"
+    assert run_reap(base) == 0
+    assert not status.exists()
+
+
+@pytest.mark.parametrize("stage", ["survey", "delete"])
+def test_run_stopped_by_its_deadline(base: Path, monkeypatch: pytest.MonkeyPatch, stage: str) -> None:
+    status = two_expired(base)
+
+    def late(*_: object) -> None:
+        raise cleanup.Deadline()
+
+    monkeypatch.setattr(cleanup.Cleaner, "scan" if stage == "survey" else "still_safe", late)
+    assert run_reap(base) == 0
+    assert status.read_text() == "earlier\n"
+    status.unlink()
+    assert run_reap(base) == 0
+    assert "deadline" in status.read_text() and status.read_text().count("\n") == 1
+
+
+@pytest.mark.parametrize("message", ["failed", None])
+@pytest.mark.parametrize("linked", ["note", "folder"])
+def test_the_note_is_never_reached_through_a_link(base: Path, linked: str, message: str | None) -> None:
+    other = put(base / "other" / "LAST-FAILURE.txt", "theirs\n")
+    logs = base / "logs"
+    if linked == "folder":
+        logs.symlink_to(other.parent)
+    else:
+        logs.mkdir()
+        (logs / "LAST-FAILURE.txt").symlink_to(other)
+    cleanup.set_note(logs, message)
+    assert other.read_text() == "theirs\n"
+    assert (logs if linked == "folder" else logs / "LAST-FAILURE.txt").is_symlink()
+
+
+def test_a_planted_temporary_link_is_not_written_through(base: Path) -> None:
+    other = put(base / "other", "theirs\n")
+    (base / "logs").mkdir()
+    (base / "logs" / "LAST-FAILURE.txt.tmp").symlink_to(other)
+    cleanup.set_note(base / "logs", "failed")
+    assert other.read_text() == "theirs\n"
+    assert "failed" in (base / "logs" / "LAST-FAILURE.txt").read_text()

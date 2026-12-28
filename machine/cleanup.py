@@ -457,6 +457,7 @@ class Cleaner:
         self.pending_file: Path | None = None
         self.failed: list[str] = []
         self.reaping = False
+        self.cut: str | None = None
         self.assumed = assumed or {}
         self.load_registry()
         self.processes = Processes()
@@ -887,6 +888,7 @@ class Cleaner:
                 self.scan_root(root)
         except Deadline:
             self.notes.append("deadline reached: the survey is incomplete")
+            self.cut = "deadline"
         order = {"lane build output": 0, "build output": 0, "expired artefact": 1, "worktree": 2}
         self.selected.sort(key=lambda i: (order[i.rule], -i.size))
 
@@ -950,6 +952,7 @@ class Cleaner:
                     continue
                 if total + item.size > self.config.max_bytes:
                     log.info("byte cap reached: stopping")
+                    self.cut = self.cut or "byte cap"
                     break
                 with lane_lock(item.lane):
                     why = self.still_safe(item) or self.keep_mark(item)
@@ -959,6 +962,7 @@ class Cleaner:
                     error = self.delete(item)
             except Deadline:
                 log.info("deadline reached: stopping")
+                self.cut = "deadline"
                 break
             except OSError as problem:
                 error = str(problem)
@@ -1112,11 +1116,36 @@ def on_alarm(_number: int, _frame: object) -> None:
     raise Deadline()
 
 
-def note_failure(log_dir: Path, message: str) -> None:
-    """Leave one line where a person will see it, until a reaping run ends cleanly."""
-    log_dir.mkdir(parents=True, exist_ok=True)
-    when = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
-    (log_dir / FAILURE_FILE).write_text(f"{when} {' '.join(message.split())}\n")
+def set_note(log_dir: Path, message: str | None, keep_earlier: bool = False) -> None:
+    """Write the one-line failure note, or remove it when message is None. Never goes through a link."""
+    draft = FAILURE_FILE + ".tmp"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        folder = os.open(log_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                found = os.stat(FAILURE_FILE, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                found = None
+            if found and stat.S_ISLNK(found.st_mode):
+                raise OSError("the note is a link")
+            if message is None:
+                if found:
+                    os.unlink(FAILURE_FILE, dir_fd=folder)
+                return
+            if found and keep_earlier:
+                return
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(draft, dir_fd=folder)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            when = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+            with os.fdopen(os.open(draft, flags, 0o644, dir_fd=folder), "w") as out:
+                out.write(f"{when} {' '.join(message.split())}\n")
+            os.rename(draft, FAILURE_FILE, src_dir_fd=folder, dst_dir_fd=folder)
+        finally:
+            os.close(folder)
+    except OSError as error:
+        print(f"cannot update {log_dir / FAILURE_FILE}: {error}", file=sys.stderr)
 
 
 def command_run(args: argparse.Namespace) -> int:
@@ -1124,7 +1153,7 @@ def command_run(args: argparse.Namespace) -> int:
         return run_once(args)
     except BaseException as error:
         if args.reap:
-            note_failure(Path(args.log_dir).expanduser(), f"run stopped: {type(error).__name__}: {error}")
+            set_note(Path(args.log_dir).expanduser(), f"run stopped: {type(error).__name__}: {error}")
         raise
 
 
@@ -1174,9 +1203,11 @@ def run_once(args: argparse.Namespace) -> int:
         )
         signal.alarm(0)
         if args.reap and cleaner.failed:
-            note_failure(folder, f"{len(cleaner.failed)} deletes failed, first: {cleaner.failed[0]}")
-        elif args.reap:
-            (folder / FAILURE_FILE).unlink(missing_ok=True)
+            set_note(folder, f"{len(cleaner.failed)} deletes failed, first: {cleaner.failed[0]}")
+        elif args.reap and cleaner.cut == "deadline":
+            set_note(folder, "run stopped at its deadline before it finished; see cleanup.log", keep_earlier=True)
+        elif args.reap and not cleaner.cut:
+            set_note(folder, None)
     return 1 if cleaner.failed else 0
 
 

@@ -40,7 +40,7 @@ Names are not checked where a package tool chooses them. These are the only layo
 
 ### Failures
 
-A reaping run that fails or cannot finish writes one line to `LAST-FAILURE.txt` in the log folder. The next clean reaping run removes it.
+A reaping run that fails or cannot finish writes one line to `LAST-FAILURE.txt` in the log folder. The next clean reaping run removes it. A run stopped by its deadline or byte cap is not clean; a deadline stop writes its own line if there is none. The note is never written or removed through a link.
 
 ### Also
 
