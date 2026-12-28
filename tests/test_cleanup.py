@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -893,7 +895,10 @@ def mark_from(base: Path, *folders: Path) -> None:
 
 
 def registry_config(base: Path, entries: dict[Path, tuple[str, str]], **extra: Any) -> cleanup.Config:
-    body = {str(path): {"kind": kind, "expires": expires or None} for path, (kind, expires) in entries.items()}
+    body = {
+        str(path): {"kind": kind, "expires": expires or None, "folder": identity(path)}
+        for path, (kind, expires) in entries.items()
+    }
     registry = put(base / "registry.json", json.dumps(body))
     return config(base, registry=str(registry), **extra)
 
@@ -935,11 +940,17 @@ def test_registry_follows_the_marker_rules(base: Path, name: str, kind: str, exp
     assert (path / "data.bin").exists()
 
 
+def test_keep_mark_wins_over_a_rebuildable_one_from_either_place(base: Path) -> None:
+    inside = folder(base, "inside", "only-copy")
+    central = folder(base, "central", "rebuildable")
+    reap(registry_config(base, {inside: ("rebuildable", YESTERDAY), central: ("only-copy", "")}))
+    assert inside.exists() and central.exists()
+
+
 def test_marker_in_the_folder_wins_over_the_registry(base: Path) -> None:
-    kept = folder(base, "kept", "only-copy")
     goes = folder(base, "goes", "rebuildable")
-    reap(registry_config(base, {kept: ("rebuildable", YESTERDAY), goes: ("only-copy", "")}))
-    assert kept.exists() and not goes.exists()
+    reap(registry_config(base, {goes: ("rebuildable", TOMORROW)}))
+    assert not goes.exists()
 
 
 def test_broken_registry_stops_the_run(base: Path) -> None:
@@ -1005,3 +1016,169 @@ def test_worktree_with_read_only_build_output_is_removed(base: Path, repo: Path,
     frozen(out / "debug" / "deep", out / "debug")
     reap(repo_config(base, repo))
     assert not tree.exists()
+
+
+def identity(path: Path) -> list[float]:
+    found = os.lstat(path)
+    return [found.st_ino, found.st_birthtime]
+
+
+def mark_cli(base: Path, path: Path | str, kind: str) -> None:
+    extra = ["--expires", YESTERDAY] if kind == "rebuildable" else []
+    cleanup.main(["--config", str(settings_file(base)), "mark", str(path), "--kind", kind, *extra])
+
+
+def cli_config(base: Path) -> cleanup.Config:
+    return config(base, registry=str(base / "conf" / "registry.json"))
+
+
+def registered(base: Path) -> dict[str, Any]:
+    return json.loads((base / "conf" / "registry.json").read_text())
+
+
+def test_entry_does_not_pass_to_a_recreated_folder(base: Path, frozen: Any) -> None:
+    old = folder(base, "old")
+    frozen(old)
+    mark_cli(base, old, "rebuildable")
+    old.chmod(0o700)
+    shutil.rmtree(old)
+    new = folder(base, "old")
+    cleaner = cleanup.Cleaner(cli_config(base))
+    cleaner.survey()
+    assert cleaner.selected == [] and registered(base)
+    cleaner.reap(LOG)
+    assert (new / "data.bin").exists() and registered(base) == {}
+
+
+def test_entry_of_a_folder_removed_by_hand_is_dropped(base: Path, frozen: Any) -> None:
+    old = folder(base, "old")
+    frozen(old)
+    mark_cli(base, old, "rebuildable")
+    old.chmod(0o700)
+    shutil.rmtree(old)
+    reap(cli_config(base))
+    assert registered(base) == {}
+
+
+def test_entry_without_a_folder_identity_keeps_the_folder(base: Path) -> None:
+    old = folder(base, "old")
+    put(base / "registry.json", json.dumps({str(old): {"kind": "rebuildable", "expires": YESTERDAY}}))
+    assert reap(config(base, registry=str(base / "registry.json"))).selected == []
+    assert old.exists()
+
+
+@pytest.mark.parametrize("kind", ["only-copy", "sealed"])
+def test_a_dry_run_never_lists_a_kept_folder_or_its_contents(base: Path, kind: str) -> None:
+    mark(folder(base, "outer"), "rebuildable")
+    mark(folder(base, "outer/kept"), kind)
+    put(base / "root" / "outer" / "kept" / "__pycache__" / "m.cpython-39.pyc")
+    mark(folder(base, "alone"), kind)
+    cleaner = cleanup.Cleaner(config(base))
+    cleaner.survey()
+    assert cleaner.selected == []
+
+
+@pytest.mark.parametrize("kind", ["Only-Copy", "SEALED"])
+def test_keep_mark_in_any_letter_case_wins(base: Path, kind: str) -> None:
+    kept = folder(base, "outer/kept")
+    mark(base / "root" / "outer", "rebuildable")
+    mark(kept, kind, "")
+    cleaner = reap(config(base))
+    assert kept.exists()
+    assert any(why == f"holds a {kind.lower()} folder" for _, _, why in cleaner.kept)
+
+
+def test_keep_mark_typed_in_another_letter_case_still_binds(base: Path, frozen: Any) -> None:
+    kept = folder(base, "outer/Kept")
+    mark(base / "root" / "outer", "rebuildable")
+    frozen(kept)
+    mark_cli(base, base / "root" / "outer" / "kEPT", "only-copy")
+    reap(cli_config(base))
+    assert (kept / "data.bin").exists()
+
+
+def test_keep_mark_follows_a_renamed_folder(base: Path, frozen: Any) -> None:
+    kept = folder(base, "outer/kept")
+    frozen(kept)
+    mark_cli(base, kept, "sealed")
+    kept.rename(kept.with_name("moved"))
+    mark(base / "root" / "outer", "rebuildable")
+    reap(cli_config(base))
+    assert (kept.with_name("moved") / "data.bin").exists()
+
+
+def test_keep_mark_wins_over_a_read_only_marker_file(base: Path, frozen: Any) -> None:
+    kept = folder(base, "kept", "rebuildable")
+    (kept / cleanup.MARKER).chmod(0o400)
+    frozen(kept)
+    mark_cli(base, kept, "sealed")
+    reap(cli_config(base))
+    assert (kept / "data.bin").exists()
+
+
+@pytest.mark.parametrize("text", ["{", '{"kind": "keep"}', "[]", None])
+def test_marker_that_cannot_be_understood_beats_the_registry(base: Path, text: str | None) -> None:
+    kept = folder(base, "kept")
+    if text is None:
+        (kept / cleanup.MARKER).symlink_to(kept / "nowhere")
+    else:
+        put(kept / cleanup.MARKER, text)
+    reap(registry_config(base, {kept: ("rebuildable", YESTERDAY)}))
+    assert (kept / "data.bin").exists()
+
+
+@pytest.mark.parametrize("where", ["registry", "folder", "parent", "parent-registry"])
+@pytest.mark.parametrize("when", ["after-survey", "during-recheck"])
+def test_keep_mark_that_appears_mid_run(base: Path, monkeypatch: pytest.MonkeyPatch, where: str, when: str) -> None:
+    kept = folder(base, "outer/kept", "rebuildable")
+    cleaner = cleanup.Cleaner(cli_config(base))
+    cleaner.survey()
+    assert [i.path for i in cleaner.selected] == [str(kept)]
+
+    def appear() -> None:
+        target_folder = kept.parent if where.startswith("parent") else kept
+        if where.endswith("registry"):
+            entry = {"kind": "sealed", "expires": None, "folder": identity(target_folder)}
+            put(base / "conf" / "registry.json", json.dumps({str(target_folder): entry}))
+        else:
+            mark(target_folder, "sealed", "")
+
+    if when == "after-survey":
+        appear()
+    else:
+
+        def uses(self: Any, path: str) -> None:
+            appear()
+
+        monkeypatch.setattr(cleanup.Processes, "uses", uses)
+    cleaner.reap(LOG)
+    assert (kept / "data.bin").exists()
+
+
+def test_registry_writes_wait_for_the_lock(base: Path) -> None:
+    kept = folder(base, "kept")
+    cfg = cli_config(base)
+    (base / "conf").mkdir()
+    with open(base / "conf" / "registry.json.lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        writer = threading.Thread(
+            target=cleanup.add_to_registry, args=(cfg.registry, str(kept), cleanup.Marker("sealed", None, None, None))
+        )
+        writer.start()
+        writer.join(0.5)
+        assert writer.is_alive()
+    writer.join(5)
+    assert list(registered(base)) == [str(kept)]
+
+
+def test_making_writable_leaves_a_mounted_volume_alone(
+    base: Path, frozen: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    volume = base / "tree" / "mnt"
+    (volume / "inner").mkdir(parents=True)
+    frozen(volume / "inner", volume)
+    monkeypatch.setattr(cleanup.os.path, "ismount", lambda p: str(p) == str(volume))
+    cleanup.make_writable(str(base / "tree"))
+    assert stat.S_IMODE(volume.stat().st_mode) == 0o500
+    volume.chmod(0o700)
+    assert stat.S_IMODE((volume / "inner").stat().st_mode) == 0o500

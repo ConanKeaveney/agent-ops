@@ -32,7 +32,9 @@ Names are not checked where a package tool chooses them. These are the only layo
 
 ### Markers that cannot be written, and read-only folders
 
-- A folder that cannot take a marker gets an entry in `registry.json` beside the config (`path` to the same fields). The same rules apply, and a marker inside the folder wins.
+- A folder that cannot take a marker gets an entry in `registry.json` beside the config (`path` to the same fields). The same rules apply, and a marker inside the folder wins, except over a keep mark.
+- An entry belongs to the folder it was made for (inode and creation time), not to the path: a new folder there is not covered. Rebuildable entries of folders that are gone are dropped.
+- An `only-copy`, `sealed` or unreadable mark wins wherever it is, and all marks are read again before each delete.
 - A selected tree is made writable first: owner bits, folders inside the tree only, links not followed.
 - Under a read-only parent folder, build output is left and reported. An expired artefact folder is emptied and stays.
 

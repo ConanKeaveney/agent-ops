@@ -27,11 +27,12 @@ import sys
 import time
 from pathlib import Path
 from typing import Any, NamedTuple
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 LABEL = "dev.agent-ops.cleanup"
 MARKER = ".artefact.json"
-KINDS = ("rebuildable", "only-copy", "sealed")
+KEEP_KINDS = ("only-copy", "sealed")
+KINDS = ("rebuildable", *KEEP_KINDS)
 PROTECTED_PREFIXES = ("v2-", "v3-")
 PROTECTED_WORDS = ("private", "keys", "truth", "sealed", "holdout", "grading", "off-limits")
 LANE = re.compile(r"^lane-\d+$")
@@ -124,7 +125,7 @@ def read_marker(folder: str) -> Marker | None:
     try:
         text = Path(folder, MARKER).read_text()
     except FileNotFoundError:
-        return None
+        return INVALID if os.path.islink(os.path.join(folder, MARKER)) else None
     except (OSError, UnicodeDecodeError):
         return INVALID
     try:
@@ -137,6 +138,8 @@ def parse_marker(data: Any) -> Marker:
     try:
         kind = data["kind"]
         expires = data.get("expires")
+        if isinstance(kind, str) and kind.lower() in KEEP_KINDS:
+            kind = kind.lower()
         if kind not in KINDS:
             return INVALID
         date = datetime.date.fromisoformat(expires) if expires else None
@@ -158,24 +161,96 @@ def write_marker(folder: str, marker: Marker) -> None:
     Path(folder, MARKER).write_text(json.dumps(marker_body(marker), indent=1) + "\n")
 
 
-def read_registry(path: Path | None) -> dict[str, Marker]:
+class Entry(NamedTuple):
+    marker: Marker
+    folder: tuple[int, float] | None
+
+
+def identity(path: str) -> tuple[int, float] | None:
+    """Inode and creation time. The device number is left out: it can change when the machine restarts."""
+    try:
+        found = os.lstat(path)
+    except OSError:
+        return None
+    return found.st_ino, found.st_birthtime
+
+
+def read_registry(path: Path | None) -> dict[str, Entry]:
     """Markers for folders that cannot hold one. An unreadable file stops the run: it may say what to keep."""
     if path is None:
         return {}
     try:
-        data = json.loads(path.read_text())
-        return {folder: parse_marker(body) for folder, body in data.items()}
+        entries = {}
+        for folder, body in json.loads(path.read_text()).items():
+            found = body.get("folder") if isinstance(body, dict) else None
+            pair = (found[0], found[1]) if isinstance(found, list) and len(found) == 2 else None
+            entries[folder] = Entry(parse_marker(body), pair)
+        return entries
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError, AttributeError) as error:
+    except (OSError, ValueError, AttributeError, TypeError) as error:
         raise SystemExit(f"cannot read the marker registry {path}: {error}") from None
 
 
-def write_registry(path: Path, markers: dict[str, Marker]) -> None:
-    body = {folder: marker_body(marker) for folder, marker in sorted(markers.items())}
-    draft = path.with_name(path.name + ".tmp")
-    draft.write_text(json.dumps(body, indent=1) + "\n")
-    os.replace(draft, path)
+def by_folder(entries: dict[str, Entry]) -> dict[object, Marker]:
+    """Entries by the folder they were made for. A keep mark with no folder identity holds by path."""
+    found: dict[object, Marker] = {}
+    for path, (marker, folder) in entries.items():
+        key: object = folder or (None if marker.kind == "rebuildable" else path.lower())
+        if key and (key not in found or found[key].kind == "rebuildable"):
+            found[key] = marker
+    return found
+
+
+def registry_marker(index: dict[object, Marker], folder: str) -> Marker | None:
+    if not index:
+        return None
+    return index.get(folder.lower()) or index.get(identity(folder))
+
+
+@contextlib.contextmanager
+def registry_entries(path: Path) -> Iterator[dict[str, Entry]]:
+    """Change the registry under a lock, so that a mark made during a run is not lost."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_name(path.name + ".lock"), "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        entries = read_registry(path)
+        before = dict(entries)
+        yield entries
+        if entries == before:
+            return
+        body = {
+            folder: {**marker_body(e.marker), "folder": e.folder and list(e.folder)}
+            for folder, e in sorted(entries.items())
+        }
+        draft = path.with_name(path.name + ".tmp")
+        draft.write_text(json.dumps(body, indent=1) + "\n")
+        os.replace(draft, path)
+
+
+def add_to_registry(path: Path, folder: str, marker: Marker) -> None:
+    with registry_entries(path) as entries:
+        entries[folder] = Entry(marker, identity(folder))
+
+
+def drop_rebuildable(path: Path | None, gone: Callable[[str, Entry], bool]) -> None:
+    """Forget rebuildable entries. Keep marks stay: their folder may only have been renamed."""
+    if path is None or not path.exists():
+        return
+    with registry_entries(path) as entries:
+        for folder in [f for f, e in entries.items() if e.marker.kind == "rebuildable" and gone(f, e)]:
+            del entries[folder]
+
+
+def stale(folder: str, entry: Entry) -> bool:
+    """True when the folder the entry was made for is no longer at this path."""
+    try:
+        os.lstat(folder)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return identity(folder) != entry.folder
 
 
 def run_text(args: list[str], timeout: float = 60) -> tuple[int, str]:
@@ -382,7 +457,7 @@ class Cleaner:
         self.failed: list[str] = []
         self.reaping = False
         self.assumed = assumed or {}
-        self.registry = read_registry(config.registry)
+        self.load_registry()
         self.processes = Processes()
         self.today = datetime.date.today()
         self.now = time.time()
@@ -396,8 +471,34 @@ class Cleaner:
         if time.monotonic() > self.ends:
             raise Deadline()
 
+    def load_registry(self) -> None:
+        self.registry = by_folder(read_registry(self.config.registry))
+
     def marker(self, folder: str) -> Marker | None:
-        return read_marker(folder) or self.registry.get(folder) or self.assumed.get(folder)
+        """The folder's own marker, else its registry entry. A keep mark in either one wins."""
+        found = [m for m in (read_marker(folder), registry_marker(self.registry, folder)) if m]
+        if not found:
+            return self.assumed.get(folder)
+        return next((m for m in found if m.kind != "rebuildable"), found[0])
+
+    def keep_mark(self, item: Item) -> str | None:
+        """Read every mark on, above and inside the item again."""
+        self.load_registry()
+
+        def fail(error: OSError) -> None:
+            raise error
+
+        folders = [folder for folder, _, _ in os.walk(item.path, onerror=fail)]
+        above = os.path.dirname(item.path)
+        while under(above, item.root):
+            folders.append(above)
+            above = os.path.dirname(above)
+        for folder in folders:
+            self.tick()
+            marker = self.marker(folder)
+            if marker and marker.kind != "rebuildable":
+                return f"marked {marker.kind}: {folder}"
+        return None
 
     def scan(self, top: str, root: str) -> Scan:
         """One walk of a tree: size, age, build directories, markers and what forbids deleting it whole."""
@@ -790,6 +891,7 @@ class Cleaner:
 
     def still_safe(self, item: Item) -> str | None:
         """Judge the item again, just before deleting it."""
+        self.load_registry()
         self.processes.refresh()
         if os.path.islink(item.path) or real(item.path) != item.path:
             return "path changed"
@@ -830,21 +932,12 @@ class Cleaner:
         except OSError as error:
             return str(error)
         self.remember(item.path, False)
-        self.forget(item.path)
+        drop_rebuildable(self.config.registry, lambda folder, _: under(folder, item.path))
         return None
-
-    def forget(self, deleted: str) -> None:
-        """Drop registry entries for folders that this delete took away or emptied."""
-        gone = [folder for folder in self.registry if under(folder, deleted)]
-        if gone and self.config.registry:
-            current = read_registry(self.config.registry)
-            for folder in gone:
-                self.registry.pop(folder)
-                current.pop(folder, None)
-            write_registry(self.config.registry, current)
 
     def reap(self, log: logging.Logger) -> tuple[int, int]:
         count = total = 0
+        drop_rebuildable(self.config.registry, stale)
         for path in sorted(self.pending):
             if not os.path.lexists(path):
                 self.remember(path, False)
@@ -858,7 +951,7 @@ class Cleaner:
                     log.info("byte cap reached: stopping")
                     break
                 with lane_lock(item.lane):
-                    why = self.still_safe(item)
+                    why = self.still_safe(item) or self.keep_mark(item)
                     if why:
                         log.info("skip (%s): %s", why, item.path)
                         continue
@@ -1074,10 +1167,7 @@ def record_marker(config: Config, folder: str, marker: Marker) -> str:
     except OSError:
         if not config.registry:
             raise
-    config.registry.parent.mkdir(parents=True, exist_ok=True)
-    markers = read_registry(config.registry)
-    markers[folder] = marker
-    write_registry(config.registry, markers)
+    add_to_registry(config.registry, folder, marker)
     return "registered"
 
 
@@ -1097,10 +1187,10 @@ def command_mark(args: argparse.Namespace) -> int:
 def command_mark_inventory(args: argparse.Namespace) -> int:
     config = Config.load(args.config)
     markers, skipped = read_inventory(args.inventory, config)
-    registry = read_registry(config.registry)
+    registry = by_folder(read_registry(config.registry))
     done = collections.Counter()
     for folder, marker in sorted(markers.items()):
-        if os.path.exists(os.path.join(folder, MARKER)) or folder in registry:
+        if os.path.exists(os.path.join(folder, MARKER)) or registry_marker(registry, folder):
             skipped.append((folder, "already marked"))
             continue
         where = "would mark"
